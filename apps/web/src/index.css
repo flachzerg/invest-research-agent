@@ -1,0 +1,49 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --bauhaus-paper: #f5f3ee;
+    --bauhaus-surface: #ffffff;
+    --bauhaus-ink: #141413;
+    --bauhaus-muted: #57534e;
+    --bauhaus-cobalt: #1d4ed8;
+    --bauhaus-vermilion: #d63b25;
+    --bauhaus-ochre: #eab308;
+    --bauhaus-grid: #e4e0d8;
+  }
+
+  * {
+    border-color: var(--bauhaus-ink);
+  }
+
+  body {
+    font-family: "Inter", "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    background-color: var(--bauhaus-paper);
+    color: var(--bauhaus-ink);
+    font-feature-settings: "tnum" 1, "cv02" 1;
+  }
+}
+
+.bauhaus-card {
+  background: var(--bauhaus-surface);
+  border: 1.5px solid var(--bauhaus-ink);
+  border-radius: 2px;
+  box-shadow: 3px 3px 0px #141413;
+}
+
+.bauhaus-frame {
+  background: var(--bauhaus-surface);
+  border: 1.5px solid var(--bauhaus-ink);
+  border-radius: 2px;
+}
+
+.bauhaus-grid-bg {
+  background-image:
+    linear-gradient(to right, rgba(20, 20, 19, 0.045) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(20, 20, 19, 0.045) 1px, transparent 1px);
+  background-size: 24px 24px;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
