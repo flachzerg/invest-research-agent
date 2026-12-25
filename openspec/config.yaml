@@ -1,0 +1,17 @@
+schema: spec-driven
+
+context: |
+  Project: US Tech Company Continuous Tracking & Fundamental Research Agent (invest-research-agent v2)
+  Architecture: Modular Hexagonal Design (Option 2)
+  - 5 framework-independent core domain modules (zero pi-* imports):
+    1. Data Engine (PostgreSQL 16 + pgvector + pluggable multi-source ingestion + SQL analytics + 4-type signal engine)
+    2. Memory System (Working + Episodic + temporally versioned Semantic memory)
+    3. Context Builder (layered context compiler + credibility/decay/diversity ranker + observable ContextSnapshot)
+    4. Domain Tools & Guardrails (6 deterministic SQL/valuation tools + temporal cutoff enforcement + structured tracing)
+    5. Verification Engine (deterministic citation, chunk-quote, numeric reconciliation, Tier-4 hierarchy auditor)
+  - 1 thin Pi Runtime isolation layer (@earendil-works/pi-coding-agent headless SDK with noTools: "builtin" + official ExtensionAPI extensions)
+  - Bauhaus Web Workbench (React + Vite + Tailwind + shadcn/ui Radix components + Lucide icons + Recharts) with 4 visual views: Agent Conversation, Data Engine, Context Builder, Memory System.
+  Guiding Principles:
+  - General, principled architecture; solve root requirements cleanly without overfitting to narrow tests.
+  - Prefer concise, positive, affirmative instructions in prompts and specifications.
+  - Conserve disk space and memory (~1.9 GB free RAM target).

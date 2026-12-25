@@ -1,0 +1,367 @@
+import type { Pool } from "pg";
+import { getCompanyByTicker, type SignalEvidenceRef, type SignalRow } from "../storage/queries.js";
+
+export interface SignalDetectionOptions {
+  ticker: string;
+  asOfDate: Date;
+  spikeRatioThreshold?: number;
+  spikeMinCount7d?: number;
+}
+
+export function computeSignalConfidence(
+  bestCredibilityTier: 1 | 2 | 3 | 4,
+  distinctSourceTypesCount: number,
+): number {
+  const baseByTier: Record<1 | 2 | 3 | 4, number> = { 1: 0.85, 2: 0.65, 3: 0.55, 4: 0.35 };
+  const raw = Math.min(0.95, baseByTier[bestCredibilityTier] + Math.max(0, distinctSourceTypesCount - 1) * 0.1);
+  return Number((bestCredibilityTier === 4 ? Math.min(raw, 0.45) : raw).toFixed(3));
+}
+
+function filterRefsBeforeCutoff(refs: SignalEvidenceRef[], asOfDate: Date): SignalEvidenceRef[] {
+  const cutoffMs = asOfDate.getTime();
+  return refs.filter((ref) => {
+    const t = Date.parse(ref.publishedAt);
+    return Number.isFinite(t) && t <= cutoffMs;
+  });
+}
+
+export async function upsertSignal(
+  pool: Pool,
+  payload: {
+    signalKey: string;
+    companyId: number;
+    ticker: string;
+    signalType: string;
+    asOfDate: Date;
+    eventWindowStart: Date;
+    eventWindowEnd: Date;
+    independentSourceCount: number;
+    sourceTypes: string[];
+    bestCredibilityTier: 1 | 2 | 3 | 4;
+    confidence: number;
+    whatHappened: string;
+    whyFollowUp: string;
+    counterEvidence: string;
+    evidenceRefs: SignalEvidenceRef[];
+    metadata: Record<string, unknown>;
+  },
+): Promise<SignalRow> {
+  const safeRefs = filterRefsBeforeCutoff(payload.evidenceRefs, payload.asOfDate);
+  if (safeRefs.length === 0) {
+    throw new Error(`Signal ${payload.signalKey} requires at least one pre-cutoff evidence ref`);
+  }
+
+  const res = await pool.query<{ id: string; detected_at: string; status: string }>(
+    `INSERT INTO signals (
+       signal_key, company_id, signal_type, as_of_date, detected_at,
+       event_window_start, event_window_end, independent_source_count,
+       source_types, best_credibility_tier, confidence, status,
+       what_happened, why_follow_up, counter_evidence, evidence_refs, metadata
+     )
+     VALUES ($1, $2, $3, $4::timestamptz, now(), $5::timestamptz, $6::timestamptz, $7,
+             $8::jsonb, $9, $10, 'active', $11, $12, $13, $14::jsonb, $15::jsonb)
+     ON CONFLICT (signal_key) DO UPDATE SET
+       detected_at = now(),
+       event_window_start = EXCLUDED.event_window_start,
+       event_window_end = EXCLUDED.event_window_end,
+       independent_source_count = EXCLUDED.independent_source_count,
+       source_types = EXCLUDED.source_types,
+       best_credibility_tier = EXCLUDED.best_credibility_tier,
+       confidence = EXCLUDED.confidence,
+       what_happened = EXCLUDED.what_happened,
+       why_follow_up = EXCLUDED.why_follow_up,
+       counter_evidence = EXCLUDED.counter_evidence,
+       evidence_refs = EXCLUDED.evidence_refs,
+       metadata = EXCLUDED.metadata
+     RETURNING id, detected_at::text AS detected_at, status`,
+    [
+      payload.signalKey,
+      payload.companyId,
+      payload.signalType,
+      payload.asOfDate.toISOString(),
+      payload.eventWindowStart.toISOString(),
+      payload.eventWindowEnd.toISOString(),
+      payload.independentSourceCount,
+      JSON.stringify(payload.sourceTypes),
+      payload.bestCredibilityTier,
+      payload.confidence,
+      payload.whatHappened,
+      payload.whyFollowUp,
+      payload.counterEvidence,
+      JSON.stringify(safeRefs),
+      JSON.stringify(payload.metadata),
+    ],
+  );
+
+  const row = res.rows[0]!;
+  return {
+    id: Number(row.id),
+    signalKey: payload.signalKey,
+    companyId: payload.companyId,
+    ticker: payload.ticker,
+    signalType: payload.signalType,
+    asOfDate: payload.asOfDate.toISOString(),
+    detectedAt: new Date(row.detected_at).toISOString(),
+    eventWindowStart: payload.eventWindowStart.toISOString(),
+    eventWindowEnd: payload.eventWindowEnd.toISOString(),
+    independentSourceCount: payload.independentSourceCount,
+    sourceTypes: payload.sourceTypes,
+    bestCredibilityTier: payload.bestCredibilityTier,
+    confidence: payload.confidence,
+    status: row.status,
+    whatHappened: payload.whatHappened,
+    whyFollowUp: payload.whyFollowUp,
+    counterEvidence: payload.counterEvidence,
+    evidenceRefs: safeRefs,
+    metadata: payload.metadata,
+  };
+}
+
+export async function detectSignals(pool: Pool, options: SignalDetectionOptions): Promise<SignalRow[]> {
+  const company = await getCompanyByTicker(pool, options.ticker);
+  if (!company) throw new Error(`Unknown company ticker: ${options.ticker}`);
+
+  const asOfIso = options.asOfDate.toISOString();
+  const ratioThreshold = options.spikeRatioThreshold ?? 2.0;
+  const minCount7d = options.spikeMinCount7d ?? 3;
+  const emitted: SignalRow[] = [];
+
+  // 1. attention_spike (7d vs 30d weekly baseline)
+  const spikeStats = await pool.query<{ count_7d: string; count_prev_30d: string }>(
+    `SELECT
+       COUNT(DISTINCT COALESCE(r.event_cluster_id, r.content_hash)) FILTER (
+         WHERE r.published_at > ($2::timestamptz - INTERVAL '7 days') AND r.published_at <= $2::timestamptz
+       )::text AS count_7d,
+       COUNT(DISTINCT COALESCE(r.event_cluster_id, r.content_hash)) FILTER (
+         WHERE r.published_at > ($2::timestamptz - INTERVAL '37 days') AND r.published_at <= ($2::timestamptz - INTERVAL '7 days')
+       )::text AS count_prev_30d
+     FROM evidence_chunks ec
+     JOIN raw_items r ON r.id = ec.raw_item_id
+     WHERE ec.company_id = $1 AND r.published_at <= $2::timestamptz AND r.published_at > ($2::timestamptz - INTERVAL '37 days')`,
+    [company.id, asOfIso],
+  );
+
+  const count7d = Number(spikeStats.rows[0]?.count_7d ?? 0);
+  const countPrev30d = Number(spikeStats.rows[0]?.count_prev_30d ?? 0);
+  const baselineWeekly = countPrev30d > 0 ? Number(((countPrev30d / 30) * 7).toFixed(2)) : 0;
+  const ratio = baselineWeekly > 0 ? Number((count7d / baselineWeekly).toFixed(2)) : null;
+
+  if (count7d >= minCount7d && (baselineWeekly > 0 ? (ratio ?? 0) >= ratioThreshold : count7d >= 5)) {
+    const evRes = await pool.query<{
+      chunk_id: string;
+      raw_item_id: string;
+      source_id: string;
+      source_name: string;
+      source_type: string;
+      publisher_group: string | null;
+      credibility_tier: number;
+      url: string;
+      location_ref: string;
+      published_at: string;
+    }>(
+      `SELECT DISTINCT ON (r.id)
+         ec.id AS chunk_id, r.id AS raw_item_id, s.id AS source_id, s.name AS source_name,
+         s.source_type, s.publisher_group, s.credibility_tier, r.url, ec.location_ref,
+         r.published_at::text AS published_at
+       FROM evidence_chunks ec
+       JOIN raw_items r ON r.id = ec.raw_item_id
+       JOIN sources s ON s.id = r.source_id
+       WHERE ec.company_id = $1 AND r.published_at > ($2::timestamptz - INTERVAL '7 days') AND r.published_at <= $2::timestamptz
+       ORDER BY r.id, s.credibility_tier ASC, ec.id ASC
+       LIMIT 10`,
+      [company.id, asOfIso],
+    );
+
+    if (evRes.rows.length > 0) {
+      const bestTier = Math.min(...evRes.rows.map((r) => r.credibility_tier)) as 1 | 2 | 3 | 4;
+      const sourceTypes = Array.from(new Set(evRes.rows.map((r) => r.source_type)));
+      const indep = new Set(evRes.rows.map((r) => `${r.source_type}:${r.publisher_group ?? r.source_id}`));
+      emitted.push(
+        await upsertSignal(pool, {
+          signalKey: `${company.ticker}:attention_spike:${asOfIso}:7d-vs-30d`,
+          companyId: company.id,
+          ticker: company.ticker,
+          signalType: "attention_spike",
+          asOfDate: options.asOfDate,
+          eventWindowStart: new Date(options.asOfDate.getTime() - 7 * 24 * 3600 * 1000),
+          eventWindowEnd: options.asOfDate,
+          independentSourceCount: indep.size,
+          sourceTypes,
+          bestCredibilityTier: bestTier,
+          confidence: computeSignalConfidence(bestTier, sourceTypes.length),
+          whatHappened: `${company.ticker} 过去 7 天独立事件数达 ${count7d} 条，较前 30 天周均基线（${baselineWeekly} 条/周）显著上升${ratio !== null ? `（${ratio}x）` : ""}。`,
+          whyFollowUp: "关注度异常放大常对应产品发布、供应链变化、监管或治理催化，需跟进其对基本面预期的影响。",
+          counterEvidence:
+            bestTier === 4
+              ? "当前样本全部来自 Tier 4 社区来源，置信度上限 0.45，需结合官方披露或主流媒体二次验证。"
+              : "需核查是否由单一周期性发布日历集中触发，区分短期噪音与持续趋势。",
+          evidenceRefs: evRes.rows.map((r) => ({
+            chunkId: Number(r.chunk_id),
+            rawItemId: Number(r.raw_item_id),
+            sourceName: r.source_name,
+            sourceType: r.source_type,
+            credibilityTier: r.credibility_tier as 1 | 2 | 3 | 4,
+            url: r.url,
+            locationRef: r.location_ref,
+            publishedAt: new Date(r.published_at).toISOString(),
+          })),
+          metadata: { count7d, countPrev30d, baselineWeekly, ratio },
+        }),
+      );
+    }
+  }
+
+  // 2. people_org_change (Tier 1 standalone SEC 8-K 5.02 + corroboration / non-SEC mentions)
+  const officialPeople = await pool.query<{
+    id: string;
+    disclosed_at: string;
+    evidence_tier: number;
+    raw_item_id: string | null;
+    chunk_id: string | null;
+    source_url: string | null;
+    location_ref: string | null;
+    source_id: string | null;
+    source_name: string | null;
+    source_type: string | null;
+    publisher_group: string | null;
+  }>(
+    `SELECT pt.id, pt.disclosed_at::text AS disclosed_at, pt.evidence_tier, pt.raw_item_id, pt.chunk_id,
+            pt.source_url, ec.location_ref, s.id AS source_id, s.name AS source_name, s.source_type, s.publisher_group
+     FROM people_timeline pt
+     LEFT JOIN evidence_chunks ec ON ec.id = pt.chunk_id
+     LEFT JOIN raw_items r ON r.id = pt.raw_item_id
+     LEFT JOIN sources s ON s.id = r.source_id
+     WHERE pt.company_id = $1 AND pt.disclosed_at <= $2::timestamptz AND pt.disclosed_at > ($2::timestamptz - INTERVAL '180 days')
+     ORDER BY pt.disclosed_at DESC, pt.evidence_tier ASC
+     LIMIT 10`,
+    [company.id, asOfIso],
+  );
+
+  const secondaryPeople = await pool.query<{
+    chunk_id: string;
+    raw_item_id: string;
+    source_id: string;
+    source_name: string;
+    source_type: string;
+    publisher_group: string | null;
+    credibility_tier: number;
+    url: string;
+    location_ref: string;
+    published_at: string;
+  }>(
+    `SELECT DISTINCT ON (r.id)
+       ec.id AS chunk_id, r.id AS raw_item_id, s.id AS source_id, s.name AS source_name,
+       s.source_type, s.publisher_group, s.credibility_tier, r.url, ec.location_ref,
+       r.published_at::text AS published_at
+     FROM evidence_chunks ec
+     JOIN raw_items r ON r.id = ec.raw_item_id
+     JOIN sources s ON s.id = r.source_id
+     WHERE ec.company_id = $1 AND s.source_type <> 'sec_edgar'
+       AND r.published_at <= $2::timestamptz AND r.published_at > ($2::timestamptz - INTERVAL '30 days')
+       AND (ec.topic_tags ? 'talent_flow' OR ec.quote_text ~* '\\m(resign|resigned|depart|departure|joined|hired|layoff|reorg|appointed|chief|executive|researcher)\\M')
+     ORDER BY r.id, s.credibility_tier ASC, ec.id ASC
+     LIMIT 8`,
+    [company.id, asOfIso],
+  );
+
+  if (officialPeople.rows.length > 0) {
+    const refs: SignalEvidenceRef[] = [];
+    const indep = new Set<string>();
+    const stSet = new Set<string>();
+    let bestTier: 1 | 2 | 3 | 4 = 4;
+
+    for (const p of officialPeople.rows) {
+      const t = p.evidence_tier as 1 | 2 | 3 | 4;
+      if (t < bestTier) bestTier = t;
+      const st = p.source_type ?? "sec_edgar";
+      stSet.add(st);
+      indep.add(`${st}:${p.publisher_group ?? p.source_id ?? "sec_gov"}`);
+      refs.push({
+        chunkId: p.chunk_id ? Number(p.chunk_id) : undefined,
+        rawItemId: p.raw_item_id ? Number(p.raw_item_id) : undefined,
+        sourceName: p.source_name ?? "SEC EDGAR",
+        sourceType: st,
+        credibilityTier: t,
+        url: p.source_url ?? "https://data.sec.gov",
+        locationRef: p.location_ref ?? `people_timeline:${p.id}`,
+        publishedAt: new Date(p.disclosed_at).toISOString(),
+      });
+    }
+    for (const c of secondaryPeople.rows) {
+      const t = c.credibility_tier as 1 | 2 | 3 | 4;
+      if (t < bestTier) bestTier = t;
+      stSet.add(c.source_type);
+      indep.add(`${c.source_type}:${c.publisher_group ?? c.source_id}`);
+      refs.push({
+        chunkId: Number(c.chunk_id),
+        rawItemId: Number(c.raw_item_id),
+        sourceName: c.source_name,
+        sourceType: c.source_type,
+        credibilityTier: t,
+        url: c.url,
+        locationRef: c.location_ref,
+        publishedAt: new Date(c.published_at).toISOString(),
+      });
+    }
+    const sourceTypes = Array.from(stSet);
+    const earliest = Math.min(...refs.map((r) => Date.parse(r.publishedAt)));
+    emitted.push(
+      await upsertSignal(pool, {
+        signalKey: `${company.ticker}:people_org_change:${asOfIso}:official-timeline`,
+        companyId: company.id,
+        ticker: company.ticker,
+        signalType: "people_org_change",
+        asOfDate: options.asOfDate,
+        eventWindowStart: new Date(earliest),
+        eventWindowEnd: options.asOfDate,
+        independentSourceCount: indep.size,
+        sourceTypes,
+        bestCredibilityTier: bestTier,
+        confidence: computeSignalConfidence(bestTier, sourceTypes.length),
+        whatHappened: `${company.ticker} 存在 ${officialPeople.rows.length} 条官方高管/董事变动披露${secondaryPeople.rows.length > 0 ? `并有 ${secondaryPeople.rows.length} 条外部关联证据印证` : ""}。`,
+        whyFollowUp: "核心高管或技术负责人变动直接影响治理稳定性与研发路线执行。",
+        counterEvidence: "需核查具体公告正文以区分常规治理轮换与异常离职。",
+        evidenceRefs: refs,
+        metadata: { officialCount: officialPeople.rows.length, corroboratingCount: secondaryPeople.rows.length },
+      }),
+    );
+  } else if (secondaryPeople.rows.length > 0) {
+    const bestTier = Math.min(...secondaryPeople.rows.map((r) => r.credibility_tier)) as 1 | 2 | 3 | 4;
+    const sourceTypes = Array.from(new Set(secondaryPeople.rows.map((r) => r.source_type)));
+    const indep = new Set(secondaryPeople.rows.map((r) => `${r.source_type}:${r.publisher_group ?? r.source_id}`));
+    emitted.push(
+      await upsertSignal(pool, {
+        signalKey: `${company.ticker}:people_org_change:${asOfIso}:non-sec-mentions`,
+        companyId: company.id,
+        ticker: company.ticker,
+        signalType: "people_org_change",
+        asOfDate: options.asOfDate,
+        eventWindowStart: new Date(options.asOfDate.getTime() - 30 * 24 * 3600 * 1000),
+        eventWindowEnd: options.asOfDate,
+        independentSourceCount: indep.size,
+        sourceTypes,
+        bestCredibilityTier: bestTier,
+        confidence: computeSignalConfidence(bestTier, sourceTypes.length),
+        whatHappened: `${company.ticker} 过去 30 天在公开访谈/博客/社区中出现 ${secondaryPeople.rows.length} 条涉及关键人才或组织动向的线索。`,
+        whyFollowUp: "关键研究者流向与团队扩张往往早于财报或正式产品发布反映战略重心转移。",
+        counterEvidence:
+          bestTier === 4
+            ? "仅来自 Tier 4 社区来源（置信度封顶 <= 0.45），属未证实线索。"
+            : "需进一步核实具体人员职级与净流入/流出方向。",
+        evidenceRefs: secondaryPeople.rows.map((r) => ({
+          chunkId: Number(r.chunk_id),
+          rawItemId: Number(r.raw_item_id),
+          sourceName: r.source_name,
+          sourceType: r.source_type,
+          credibilityTier: r.credibility_tier as 1 | 2 | 3 | 4,
+          url: r.url,
+          locationRef: r.location_ref,
+          publishedAt: new Date(r.published_at).toISOString(),
+        })),
+        metadata: { officialCount: 0, corroboratingCount: secondaryPeople.rows.length },
+      }),
+    );
+  }
+
+  return emitted;
+}

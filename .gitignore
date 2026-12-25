@@ -1,0 +1,10 @@
+node_modules/
+dist/
+apps/web/dist/
+apps/web/node_modules/
+.env
+.references/
+.sessions/
+.pi-agent/
+*.log
+.DS_Store

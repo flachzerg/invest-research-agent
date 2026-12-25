@@ -1,0 +1,35 @@
+{
+  "name": "invest-research-agent",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "description": "Modular US tech fundamental research agent on PostgreSQL 16 + pi-coding-agent headless Extensions + Bauhaus Web Workbench",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "scripts": {
+    "cli": "node --use-env-proxy --import tsx src/interfaces/cli/index.ts",
+    "api": "node --use-env-proxy --import tsx src/interfaces/api/server.ts",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc -p tsconfig.json",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "dependencies": {
+    "@earendil-works/pi-agent-core": "1.11.0",
+    "@earendil-works/pi-ai": "1.11.0",
+    "@earendil-works/pi-coding-agent": "1.11.0",
+    "@earendil-works/pi-schema": "1.11.0",
+    "commander": "^13.1.0",
+    "dotenv": "^16.4.7",
+    "fast-xml-parser": "^4.5.3",
+    "pg": "^8.13.3"
+  },
+  "devDependencies": {
+    "@types/node": "^22.19.0",
+    "@types/pg": "^8.11.11",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.2",
+    "vitest": "^3.0.9"
+  }
+}
