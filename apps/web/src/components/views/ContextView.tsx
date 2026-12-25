@@ -153,7 +153,12 @@ export function ContextView({ data }: { data: ContextResponse | null }) {
                         <Badge variant={st.badgeVariant}>{st.label}</Badge>
                         <span className="text-xs font-black tabular-nums">{layer.chars.toLocaleString()} 字符</span>
                       </div>
-                      <Progress value={pct} indicatorClassName={st.barColor} className="h-2" />
+                      <Progress
+                        value={pct}
+                        aria-label={`${st.label} 占比`}
+                        indicatorClassName={st.barColor}
+                        className="h-2"
+                      />
                     </div>
                   );
                 })}
@@ -190,7 +195,12 @@ export function ContextView({ data }: { data: ContextResponse | null }) {
                         </div>
                         <Badge variant="cobalt">{ch.contextScore.toFixed(2)}</Badge>
                       </div>
-                      <Progress value={relPct} indicatorClassName="bg-[#1D4ED8]" className="h-1.5" />
+                      <Progress
+                        value={relPct}
+                        aria-label={`ev:${ch.chunkId} 综合评分`}
+                        indicatorClassName="bg-[#1D4ED8]"
+                        className="h-1.5"
+                      />
                       <div className="text-xs text-[#57534E] leading-relaxed line-clamp-3">{ch.preview}</div>
                     </div>
                   );

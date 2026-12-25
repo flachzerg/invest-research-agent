@@ -259,6 +259,41 @@ export interface MemoryResponse {
   }>;
 }
 
+export interface IngestActionResponse {
+  runId?: number;
+  status: string;
+  itemsFetched?: number;
+  itemsInserted?: number;
+  itemsDeduped?: number;
+  chunksCreated?: number;
+  errorSummary?: string | null;
+}
+
+export interface SignalsActionResponse {
+  ticker: string;
+  asOfDate: string;
+  signals: SignalItem[];
+}
+
+export interface ReportActionResponse {
+  runId: string;
+  reportId: number | null;
+  snapshotId: number | null;
+  ticker: string;
+  asOfDate: string;
+  verification?: {
+    status?: string;
+    citationCoverage?: number;
+    quotePassRate?: number;
+    numericPassRate?: number;
+  } | null;
+  markdown: string;
+}
+
+interface FetchOptions {
+  signal?: AbortSignal;
+}
+
 async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, init);
   if (!res.ok) {
@@ -269,35 +304,42 @@ async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
-  health: () => fetchJson<{ ok: boolean; llmModel: string; llmConfigured: boolean }>("/api/health"),
-  overview: () => fetchJson<OverviewResponse>("/api/overview"),
-  companies: () => fetchJson<{ companies: CompanySummary[] }>("/api/companies"),
-  company: (ticker: string, asOf: string) =>
+  health: (opts?: FetchOptions) =>
+    fetchJson<{ ok: boolean; llmModel: string; llmConfigured: boolean }>("/api/health", {
+      signal: opts?.signal,
+    }),
+  overview: (opts?: FetchOptions) => fetchJson<OverviewResponse>("/api/overview", { signal: opts?.signal }),
+  companies: (opts?: FetchOptions) =>
+    fetchJson<{ companies: CompanySummary[] }>("/api/companies", { signal: opts?.signal }),
+  company: (ticker: string, asOf: string, opts?: FetchOptions) =>
     fetchJson<CompanyBundleResponse>(
       `/api/company/${encodeURIComponent(ticker)}?as_of=${encodeURIComponent(asOf)}`,
+      { signal: opts?.signal },
     ),
-  context: (ticker: string, asOf: string) =>
+  context: (ticker: string, asOf: string, opts?: FetchOptions) =>
     fetchJson<ContextResponse>(
       `/api/context/${encodeURIComponent(ticker)}?as_of=${encodeURIComponent(asOf)}`,
+      { signal: opts?.signal },
     ),
-  memory: (ticker: string, asOf: string) =>
+  memory: (ticker: string, asOf: string, opts?: FetchOptions) =>
     fetchJson<MemoryResponse>(
       `/api/memory/${encodeURIComponent(ticker)}?as_of=${encodeURIComponent(asOf)}`,
+      { signal: opts?.signal },
     ),
   runIngest: (tickers?: string[]) =>
-    fetchJson("/api/actions/ingest", {
+    fetchJson<IngestActionResponse>("/api/actions/ingest", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ tickers }),
     }),
   runSignals: (ticker: string, asOf: string) =>
-    fetchJson("/api/actions/signals", {
+    fetchJson<SignalsActionResponse>("/api/actions/signals", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ ticker, as_of: asOf }),
     }),
   runReport: (ticker: string, asOf: string) =>
-    fetchJson("/api/actions/report", {
+    fetchJson<ReportActionResponse>("/api/actions/report", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ ticker, as_of: asOf }),
@@ -315,20 +357,30 @@ export interface ChatSseHandlers {
 }
 
 export async function streamChat(
-  params: { ticker: string; asOf: string; prompt: string; sessionId?: string },
+  params: { ticker: string; asOf: string; prompt: string; sessionId?: string; signal?: AbortSignal },
   handlers: ChatSseHandlers,
 ): Promise<void> {
-  const res = await fetch("/api/chat", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      ticker: params.ticker,
-      as_of: params.asOf,
-      prompt: params.prompt,
-      sessionId: params.sessionId,
-    }),
-  });
+  let res: Response;
+  try {
+    res = await fetch("/api/chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      signal: params.signal,
+      body: JSON.stringify({
+        ticker: params.ticker,
+        as_of: params.asOf,
+        prompt: params.prompt,
+        sessionId: params.sessionId,
+      }),
+    });
+  } catch (err) {
+    if (params.signal?.aborted) return;
+    handlers.onError(err instanceof Error ? err.message : "网络连接失败");
+    return;
+  }
+
   if (!res.ok || !res.body) {
+    if (params.signal?.aborted) return;
     handlers.onError(`Chat stream failed (${res.status})`);
     return;
   }
@@ -336,46 +388,83 @@ export async function streamChat(
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
+  let terminalSeen = false;
 
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const frames = buffer.split("\n\n");
-    buffer = frames.pop() ?? "";
+  const dispatchFrame = (frame: string) => {
+    let eventName = "message";
+    let dataLine = "";
+    for (const rawLine of frame.split(/\r?\n/)) {
+      const line = rawLine.trimEnd();
+      if (line.startsWith("event:")) eventName = line.slice(6).trim();
+      else if (line.startsWith("data:")) dataLine += line.slice(5).trim();
+    }
+    if (!dataLine) return;
 
-    for (const frame of frames) {
-      let eventName = "message";
-      let dataLine = "";
-      for (const line of frame.split("\n")) {
-        if (line.startsWith("event:")) eventName = line.slice(6).trim();
-        else if (line.startsWith("data:")) dataLine += line.slice(5).trim();
+    let parsed: Record<string, any>;
+    try {
+      parsed = JSON.parse(dataLine) as Record<string, any>;
+    } catch {
+      return;
+    }
+
+    if (eventName === "delta") {
+      handlers.onDelta(String(parsed.text ?? ""));
+    } else if (eventName === "tool_start") {
+      handlers.onToolStart(String(parsed.toolName ?? ""), parsed.args);
+    } else if (eventName === "tool_end") {
+      handlers.onToolEnd(String(parsed.toolName ?? ""), Boolean(parsed.isError), Number(parsed.durationMs ?? 0));
+    } else if (eventName === "guardrail_block") {
+      handlers.onGuardrailBlock(String(parsed.toolName ?? ""), String(parsed.reason ?? ""));
+    } else if (eventName === "context_compiled") {
+      handlers.onContextCompiled(
+        Number(parsed.snapshotId ?? 0),
+        Number(parsed.metrics?.totalChars ?? 0),
+        Number(parsed.metrics?.budgetChars ?? 80000),
+      );
+    } else if (eventName === "complete") {
+      terminalSeen = true;
+      handlers.onComplete({
+        sessionId: String(parsed.sessionId ?? ""),
+        markdown: String(parsed.markdown ?? ""),
+        snapshotId: parsed.snapshotId ? Number(parsed.snapshotId) : null,
+      });
+    } else if (eventName === "error") {
+      terminalSeen = true;
+      handlers.onError(String(parsed.message ?? "Unknown error"));
+    }
+  };
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const frames = buffer.split(/\r?\n\r?\n/);
+      buffer = frames.pop() ?? "";
+      for (const frame of frames) {
+        if (frame.trim()) dispatchFrame(frame);
       }
-      if (!dataLine) continue;
-      try {
-        const parsed = JSON.parse(dataLine) as Record<string, any>;
-        if (eventName === "delta") handlers.onDelta(String(parsed.text ?? ""));
-        else if (eventName === "tool_start") handlers.onToolStart(String(parsed.toolName ?? ""), parsed.args);
-        else if (eventName === "tool_end")
-          handlers.onToolEnd(String(parsed.toolName ?? ""), Boolean(parsed.isError), Number(parsed.durationMs ?? 0));
-        else if (eventName === "guardrail_block")
-          handlers.onGuardrailBlock(String(parsed.toolName ?? ""), String(parsed.reason ?? ""));
-        else if (eventName === "context_compiled")
-          handlers.onContextCompiled(
-            Number(parsed.snapshotId ?? 0),
-            Number(parsed.metrics?.totalChars ?? 0),
-            Number(parsed.metrics?.budgetChars ?? 80000),
-          );
-        else if (eventName === "complete")
-          handlers.onComplete({
-            sessionId: String(parsed.sessionId ?? ""),
-            markdown: String(parsed.markdown ?? ""),
-            snapshotId: parsed.snapshotId ? Number(parsed.snapshotId) : null,
-          });
-        else if (eventName === "error") handlers.onError(String(parsed.message ?? "Unknown error"));
-      } catch {
-        // Ignore partial frames
-      }
+    }
+    buffer += decoder.decode();
+    if (buffer.trim()) dispatchFrame(buffer);
+
+    if (!terminalSeen && !params.signal?.aborted) {
+      handlers.onError("流式连接在收到完成事件前中断");
+    }
+  } catch (err) {
+    if (!params.signal?.aborted && !terminalSeen) {
+      handlers.onError(err instanceof Error ? err.message : "流式读取异常中断");
+    }
+  } finally {
+    try {
+      await reader.cancel();
+    } catch {
+      // Ignore cancel error on closed stream
+    }
+    try {
+      reader.releaseLock();
+    } catch {
+      // Ignore release error
     }
   }
 }

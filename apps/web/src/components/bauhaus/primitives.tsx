@@ -83,7 +83,7 @@ export function MetricTile({
           {sublabel && <span className="text-[11px] font-bold text-[#141413] tabular-nums shrink-0">{sublabel}</span>}
         </div>
         {progress !== undefined ? (
-          <Progress value={progress} indicatorClassName={barColor} className="h-2" />
+          <Progress value={progress} aria-label={label} indicatorClassName={barColor} className="h-2" />
         ) : (
           <div className="h-2 w-full rounded-[2px] bg-[#F5F3EE] border border-[#141413]/20" />
         )}

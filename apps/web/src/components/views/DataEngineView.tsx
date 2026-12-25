@@ -56,9 +56,21 @@ export function DataEngineView({
   onRunSignals: () => Promise<void>;
 }) {
   const [selectedEvidence, setSelectedEvidence] = useState<EvidenceItem | null>(null);
+  const [selectedPeriodType, setSelectedPeriodType] = useState<string>("QTD");
 
-  const revenueSeries = (bundle?.financials.metrics ?? [])
-    .filter((m) => m.metricName === "revenue")
+  const revenueMetrics = (bundle?.financials.metrics ?? []).filter((m) => m.metricName === "revenue");
+  const periodOrder = ["QTD", "FY", "YTD"];
+  const availablePeriodTypes = Array.from(new Set(revenueMetrics.map((m) => m.periodType))).sort((a, b) => {
+    const ia = periodOrder.indexOf(a);
+    const ib = periodOrder.indexOf(b);
+    return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+  });
+  const activePeriodType = availablePeriodTypes.includes(selectedPeriodType)
+    ? selectedPeriodType
+    : availablePeriodTypes[0] ?? "QTD";
+
+  const revenueSeries = revenueMetrics
+    .filter((m) => m.periodType === activePeriodType)
     .slice(0, 8)
     .reverse()
     .map((m) => ({
@@ -160,12 +172,27 @@ export function DataEngineView({
             <CardTitle>
               <FileSpreadsheet className="h-4 w-4 text-[#1D4ED8]" />
               <span>{ticker} 财务趋势</span>
+              {availablePeriodTypes.length > 0 && <Badge variant="cobalt">{activePeriodType}</Badge>}
             </CardTitle>
-            {bundle?.company.isPublic === false ? (
-              <Badge variant="ochre">非上市</Badge>
-            ) : (
-              <Badge variant="paper">{bundle?.financials.metrics.length ?? 0} 指标</Badge>
-            )}
+            <div className="flex items-center gap-1.5">
+              {availablePeriodTypes.length > 1 &&
+                availablePeriodTypes.map((pt) => (
+                  <Button
+                    key={pt}
+                    variant={pt === activePeriodType ? "cobalt" : "outline"}
+                    size="sm"
+                    className="h-7 px-2 text-[11px]"
+                    onClick={() => setSelectedPeriodType(pt)}
+                  >
+                    {pt}
+                  </Button>
+                ))}
+              {bundle?.company.isPublic === false ? (
+                <Badge variant="ochre">非上市</Badge>
+              ) : (
+                <Badge variant="paper">{bundle?.financials.metrics.length ?? 0} 指标</Badge>
+              )}
+            </div>
           </CardHeader>
           <CardContent>
             {bundle?.financials.dataGap ? (
@@ -225,6 +252,7 @@ export function DataEngineView({
                     </div>
                     <Progress
                       value={sig.confidence * 100}
+                      aria-label={`${sig.signalType} 置信度`}
                       className="h-2"
                       indicatorClassName={sig.bestCredibilityTier === 4 ? "bg-[#D63B25]" : "bg-[#1D4ED8]"}
                     />

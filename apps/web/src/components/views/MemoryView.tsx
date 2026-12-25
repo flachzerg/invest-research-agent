@@ -65,7 +65,12 @@ function SemanticRuleBody({ scope, value }: { scope: string; value: unknown }) {
               <Badge variant="white">{String(v)}</Badge>
             </div>
             {typeof v === "number" && v > 0 && v <= 1 && (
-              <Progress value={v * 100} indicatorClassName="bg-[#D63B25]" className="h-1.5" />
+              <Progress
+                value={v * 100}
+                aria-label={`${k} 权重`}
+                indicatorClassName="bg-[#D63B25]"
+                className="h-1.5"
+              />
             )}
           </div>
         ))}

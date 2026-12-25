@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   Bot,
@@ -12,6 +12,7 @@ import {
   ShieldCheck,
   User,
   Wrench,
+  XCircle,
 } from "lucide-react";
 import { CitedMarkdown, EmptyState, IconHint, MetricTile, StatusIcon } from "@/components/bauhaus/primitives";
 import { Badge } from "@/components/ui/badge";
@@ -56,6 +57,24 @@ export function AgentView({
   const [sessionId, setSessionId] = useState<string | undefined>(undefined);
   const [streaming, setStreaming] = useState(false);
 
+  const streamAbortRef = useRef<AbortController | null>(null);
+  const streamSeqRef = useRef(0);
+
+  // Isolate chat turns and Pi session per (ticker, asOf) and cancel any in-flight stream on switch/unmount
+  useEffect(() => {
+    streamAbortRef.current?.abort();
+    streamAbortRef.current = null;
+    streamSeqRef.current += 1;
+    setTurns([]);
+    setSessionId(undefined);
+    setStreaming(false);
+    return () => {
+      streamAbortRef.current?.abort();
+      streamAbortRef.current = null;
+      streamSeqRef.current += 1;
+    };
+  }, [ticker, asOf]);
+
   const latestReport = bundle?.reports[0] ?? null;
   const ver = latestReport?.verification ?? null;
 
@@ -65,6 +84,11 @@ export function AgentView({
     setDraft("");
     setStreaming(true);
 
+    streamAbortRef.current?.abort();
+    const controller = new AbortController();
+    streamAbortRef.current = controller;
+    const streamSeq = ++streamSeqRef.current;
+
     const userId = `u-${Date.now()}`;
     const assistantId = `a-${Date.now()}`;
     setTurns((prev) => [
@@ -73,64 +97,85 @@ export function AgentView({
       { id: assistantId, role: "assistant", content: "", tools: [] },
     ]);
 
-    await streamChat(
-      { ticker, asOf, prompt: text, sessionId },
-      {
-        onDelta: (delta) => {
-          setTurns((prev) =>
-            prev.map((t) => (t.id === assistantId ? { ...t, content: t.content + delta } : t)),
-          );
-        },
-        onToolStart: (toolName) => {
-          setTurns((prev) =>
-            prev.map((t) =>
-              t.id === assistantId ? { ...t, tools: [...t.tools, { name: toolName, status: "running" }] } : t,
-            ),
-          );
-        },
-        onToolEnd: (toolName, isError, durationMs) => {
-          setTurns((prev) =>
-            prev.map((t) => {
-              if (t.id !== assistantId) return t;
-              const nextTools = [...t.tools];
-              for (let i = nextTools.length - 1; i >= 0; i--) {
-                if (nextTools[i]?.name === toolName && nextTools[i]?.status === "running") {
-                  nextTools[i] = { name: toolName, status: isError ? "error" : "done", durationMs };
-                  break;
+    try {
+      await streamChat(
+        { ticker, asOf, prompt: text, sessionId, signal: controller.signal },
+        {
+          onDelta: (delta) => {
+            if (streamSeq !== streamSeqRef.current) return;
+            setTurns((prev) =>
+              prev.map((t) => (t.id === assistantId ? { ...t, content: t.content + delta } : t)),
+            );
+          },
+          onToolStart: (toolName) => {
+            if (streamSeq !== streamSeqRef.current) return;
+            setTurns((prev) =>
+              prev.map((t) =>
+                t.id === assistantId ? { ...t, tools: [...t.tools, { name: toolName, status: "running" }] } : t,
+              ),
+            );
+          },
+          onToolEnd: (toolName, isError, durationMs) => {
+            if (streamSeq !== streamSeqRef.current) return;
+            setTurns((prev) =>
+              prev.map((t) => {
+                if (t.id !== assistantId) return t;
+                const nextTools = [...t.tools];
+                for (let i = nextTools.length - 1; i >= 0; i--) {
+                  if (nextTools[i]?.name === toolName && nextTools[i]?.status === "running") {
+                    nextTools[i] = { name: toolName, status: isError ? "error" : "done", durationMs };
+                    break;
+                  }
                 }
-              }
-              return { ...t, tools: nextTools };
-            }),
-          );
+                return { ...t, tools: nextTools };
+              }),
+            );
+          },
+          onGuardrailBlock: (toolName, reason) => {
+            if (streamSeq !== streamSeqRef.current) return;
+            setTurns((prev) =>
+              prev.map((t) =>
+                t.id === assistantId
+                  ? { ...t, tools: [...t.tools, { name: toolName, status: "blocked", reason }] }
+                  : t,
+              ),
+            );
+          },
+          onContextCompiled: () => {},
+          onComplete: (payload) => {
+            if (streamSeq !== streamSeqRef.current) return;
+            if (payload.sessionId) setSessionId(payload.sessionId);
+            const finalMarkdown = payload.markdown.trim();
+            setTurns((prev) =>
+              prev.map((t) =>
+                t.id === assistantId && finalMarkdown ? { ...t, content: finalMarkdown } : t,
+              ),
+            );
+            void onRefresh();
+          },
+          onError: (msg) => {
+            if (streamSeq !== streamSeqRef.current) return;
+            setTurns((prev) =>
+              prev.map((t) => (t.id === assistantId ? { ...t, content: `Error: ${msg}` } : t)),
+            );
+          },
         },
-        onGuardrailBlock: (toolName, reason) => {
-          setTurns((prev) =>
-            prev.map((t) =>
-              t.id === assistantId
-                ? { ...t, tools: [...t.tools, { name: toolName, status: "blocked", reason }] }
-                : t,
-            ),
-          );
-        },
-        onContextCompiled: () => {},
-        onComplete: (payload) => {
-          if (payload.sessionId) setSessionId(payload.sessionId);
-          setTurns((prev) =>
-            prev.map((t) =>
-              t.id === assistantId && !t.content.trim() ? { ...t, content: payload.markdown } : t,
-            ),
-          );
-          setStreaming(false);
-          void onRefresh();
-        },
-        onError: (msg) => {
-          setTurns((prev) =>
-            prev.map((t) => (t.id === assistantId ? { ...t, content: `Error: ${msg}` } : t)),
-          );
-          setStreaming(false);
-        },
-      },
-    );
+      );
+    } catch (err) {
+      if (streamSeq === streamSeqRef.current && !controller.signal.aborted) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setTurns((prev) =>
+          prev.map((t) => (t.id === assistantId ? { ...t, content: `Error: ${msg}` } : t)),
+        );
+      }
+    } finally {
+      if (streamSeq === streamSeqRef.current) {
+        setStreaming(false);
+        if (streamAbortRef.current === controller) {
+          streamAbortRef.current = null;
+        }
+      }
+    }
   }
 
   return (
@@ -357,6 +402,8 @@ export function AgentView({
                         <div className="flex items-center gap-2 min-w-0">
                           {tr.blockedReason ? (
                             <AlertTriangle className="h-4 w-4 text-[#D63B25] shrink-0" />
+                          ) : tr.isError ? (
+                            <XCircle className="h-4 w-4 text-[#D63B25] shrink-0" />
                           ) : (
                             <CheckCircle2 className="h-4 w-4 text-[#1D4ED8] shrink-0" />
                           )}
@@ -364,8 +411,8 @@ export function AgentView({
                         </div>
                         <div className="flex items-center gap-1.5 shrink-0">
                           <Badge variant="paper">{tr.latencyMs}ms</Badge>
-                          <Badge variant={tr.blockedReason ? "vermilion" : "white"}>
-                            {tr.blockedReason ? "已拦截" : `${tr.outputChars}字符`}
+                          <Badge variant={tr.blockedReason || tr.isError ? "vermilion" : "white"}>
+                            {tr.blockedReason ? "已拦截" : tr.isError ? "执行失败" : `${tr.outputChars}字符`}
                           </Badge>
                         </div>
                       </div>

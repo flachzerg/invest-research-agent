@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  AlertTriangle,
   Bot,
   Brain,
   CheckCircle2,
@@ -7,6 +8,7 @@ import {
   Layers,
   Lock,
   RefreshCw,
+  X,
   XCircle,
 } from "lucide-react";
 import { BauhausDatePicker, getLocalIsoDate } from "@/components/bauhaus/date-picker";
@@ -28,6 +30,11 @@ import {
 } from "@/lib/api";
 
 export type ViewId = "data" | "context" | "memory" | "agent";
+
+interface ActionNotice {
+  tone: "ok" | "warn" | "error";
+  message: string;
+}
 
 const NAV_ITEMS: Array<{
   id: ViewId;
@@ -52,43 +59,132 @@ export function App() {
   const [contextData, setContextData] = useState<ContextResponse | null>(null);
   const [memoryData, setMemoryData] = useState<MemoryResponse | null>(null);
   const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [actionNotice, setActionNotice] = useState<ActionNotice | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [reloadTick, setReloadTick] = useState(0);
 
-  const loadAll = useCallback(async () => {
-    setLoading(true);
-    try {
-      const [h, compRes, ov, b, ctx, mem] = await Promise.all([
-        api.health(),
-        api.companies(),
-        api.overview(),
-        api.company(ticker, asOf),
-        api.context(ticker, asOf),
-        api.memory(ticker, asOf),
-      ]);
-      setHealthy(h.ok);
-      setCompanies(compRes.companies);
-      setOverview(ov);
-      setBundle(b);
-      setContextData(ctx);
-      setMemoryData(mem);
-    } catch {
-      setHealthy(false);
-    } finally {
-      setLoading(false);
-    }
-  }, [ticker, asOf]);
+  const requestSeqRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
+  const prevSelectionRef = useRef<string>(`${ticker}::${asOf}`);
+
+  const triggerReload = useCallback(async () => {
+    setReloadTick((t) => t + 1);
+  }, []);
 
   useEffect(() => {
-    void loadAll();
-  }, [loadAll]);
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const seq = ++requestSeqRef.current;
+
+    const selectionKey = `${ticker}::${asOf}`;
+    if (prevSelectionRef.current !== selectionKey) {
+      prevSelectionRef.current = selectionKey;
+      setBundle(null);
+      setContextData(null);
+      setMemoryData(null);
+    }
+
+    setLoading(true);
+    setLoadError(null);
+
+    void (async () => {
+      try {
+        const results = await Promise.allSettled([
+          api.health({ signal: controller.signal }),
+          api.companies({ signal: controller.signal }),
+          api.overview({ signal: controller.signal }),
+          api.company(ticker, asOf, { signal: controller.signal }),
+          api.context(ticker, asOf, { signal: controller.signal }),
+          api.memory(ticker, asOf, { signal: controller.signal }),
+        ]);
+
+        if (controller.signal.aborted || seq !== requestSeqRef.current) return;
+
+        const [healthRes, compRes, ovRes, bundleRes, ctxRes, memRes] = results;
+
+        if (healthRes.status === "fulfilled") {
+          setHealthy(healthRes.value.ok);
+        } else {
+          setHealthy(false);
+        }
+
+        const errors: string[] = [];
+
+        if (compRes.status === "fulfilled") setCompanies(compRes.value.companies);
+        else errors.push("公司列表");
+
+        if (ovRes.status === "fulfilled") setOverview(ovRes.value);
+        else errors.push("全局概览");
+
+        if (bundleRes.status === "fulfilled") setBundle(bundleRes.value);
+        else errors.push(`${ticker} 公司数据`);
+
+        if (ctxRes.status === "fulfilled") setContextData(ctxRes.value);
+        else errors.push("上下文编译");
+
+        if (memRes.status === "fulfilled") setMemoryData(memRes.value);
+        else errors.push("记忆视图");
+
+        if (errors.length > 0) {
+          setLoadError(`加载失败：${errors.join("、")}`);
+        }
+      } finally {
+        if (!controller.signal.aborted && seq === requestSeqRef.current) {
+          setLoading(false);
+        }
+      }
+    })();
+
+    return () => {
+      controller.abort();
+    };
+  }, [ticker, asOf, reloadTick]);
 
   async function runAction(kind: "ingest" | "signals" | "report") {
+    const targetTicker = ticker;
+    const targetAsOf = asOf;
     setBusyAction(kind);
+    setActionNotice(null);
     try {
-      if (kind === "ingest") await api.runIngest([ticker]);
-      else if (kind === "signals") await api.runSignals(ticker, asOf);
-      else if (kind === "report") await api.runReport(ticker, asOf);
-      await loadAll();
+      if (kind === "ingest") {
+        const res = await api.runIngest([targetTicker]);
+        if (res.status === "failed") {
+          setActionNotice({
+            tone: "error",
+            message: `${targetTicker} 采集失败：${res.errorSummary ?? "信源不可用"}`,
+          });
+        } else if (res.status === "partial_success") {
+          setActionNotice({
+            tone: "warn",
+            message: `${targetTicker} 部分采集成功（新增 ${res.itemsInserted ?? 0} 条，${res.errorSummary ?? "部分信源跳过"}）`,
+          });
+        } else {
+          setActionNotice({
+            tone: "ok",
+            message: `${targetTicker} 采集完成（新增 ${res.itemsInserted ?? 0} 条，切片 ${res.chunksCreated ?? 0} 条）`,
+          });
+        }
+      } else if (kind === "signals") {
+        const res = await api.runSignals(targetTicker, targetAsOf);
+        setActionNotice({
+          tone: "ok",
+          message: `${targetTicker} 信号检测完成（命中 ${res.signals.length} 条活跃信号）`,
+        });
+      } else if (kind === "report") {
+        const res = await api.runReport(targetTicker, targetAsOf);
+        setActionNotice({
+          tone: "ok",
+          message: `${targetTicker} 核验研报生成完成（编号 #${res.reportId ?? 0}）`,
+        });
+      }
+      setReloadTick((t) => t + 1);
+    } catch (err) {
+      setActionNotice({
+        tone: "error",
+        message: err instanceof Error ? err.message : "操作执行失败",
+      });
     } finally {
       setBusyAction(null);
     }
@@ -200,7 +296,7 @@ export function App() {
                   size="icon"
                   aria-label="刷新工作台数据"
                   disabled={loading}
-                  onClick={() => void loadAll()}
+                  onClick={() => void triggerReload()}
                 >
                   <RefreshCw className={`h-4 w-4 ${loading ? "animate-spin" : ""}`} />
                 </Button>
@@ -210,7 +306,62 @@ export function App() {
 
           {/* Active Stage */}
           <main className="flex-1 p-5 bauhaus-grid-bg overflow-y-auto">
-            <div className="max-w-[1440px] mx-auto">
+            <div className="max-w-[1440px] mx-auto flex flex-col gap-4">
+              {(loadError || actionNotice) && (
+                <div className="flex flex-col gap-2">
+                  {loadError && (
+                    <div
+                      role="alert"
+                      className="bauhaus-frame bg-white px-3.5 py-2.5 flex items-center justify-between gap-3"
+                    >
+                      <div className="flex items-center gap-2 min-w-0">
+                        <Badge variant="vermilion" className="px-1.5">
+                          <AlertTriangle className="h-3.5 w-3.5" />
+                        </Badge>
+                        <span className="text-xs font-bold truncate">{loadError}</span>
+                      </div>
+                      <Button variant="outline" size="sm" disabled={loading} onClick={() => void triggerReload()}>
+                        <RefreshCw className="h-3.5 w-3.5" />
+                        <span>重试</span>
+                      </Button>
+                    </div>
+                  )}
+                  {actionNotice && (
+                    <div
+                      role="status"
+                      className="bauhaus-frame bg-white px-3.5 py-2.5 flex items-center justify-between gap-3"
+                    >
+                      <div className="flex items-center gap-2 min-w-0">
+                        <Badge
+                          variant={
+                            actionNotice.tone === "error"
+                              ? "vermilion"
+                              : actionNotice.tone === "warn"
+                                ? "ochre"
+                                : "cobalt"
+                          }
+                          className="px-1.5"
+                        >
+                          {actionNotice.tone === "ok" ? (
+                            <CheckCircle2 className="h-3.5 w-3.5" />
+                          ) : (
+                            <AlertTriangle className="h-3.5 w-3.5" />
+                          )}
+                        </Badge>
+                        <span className="text-xs font-bold truncate">{actionNotice.message}</span>
+                      </div>
+                      <Button
+                        variant="ghost"
+                        size="icon-sm"
+                        aria-label="关闭操作提示"
+                        onClick={() => setActionNotice(null)}
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </Button>
+                    </div>
+                  )}
+                </div>
+              )}
               {view === "data" && (
                 <DataEngineView
                   ticker={ticker}
@@ -231,7 +382,7 @@ export function App() {
                   bundle={bundle}
                   busyAction={busyAction}
                   onGenerateReport={() => runAction("report")}
-                  onRefresh={loadAll}
+                  onRefresh={triggerReload}
                 />
               )}
             </div>
