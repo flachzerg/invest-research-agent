@@ -6,5 +6,6 @@ apps/web/node_modules/
 .references/
 .sessions/
 .pi-agent/
+*.tsbuildinfo
 *.log
 .DS_Store
