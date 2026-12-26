@@ -17,7 +17,11 @@ import { getCompanyByTicker } from "../../modules/data-engine/storage/queries.js
 import { MemoryService, WorkingMemory } from "../../modules/memory/index.js";
 import { createDomainTools } from "../../modules/tools/definitions.js";
 import { TemporalGuardrailService } from "../../modules/tools/guardrails.js";
-import { verifyAndFinalizeReport, type VerificationSummary } from "../../modules/verifier/verifier.js";
+import {
+  toPortableReportPath,
+  verifyAndFinalizeReport,
+  type VerificationSummary,
+} from "../../modules/verifier/verifier.js";
 import { createContextMemoryExtension } from "./extensions/context-memory.js";
 import { createResearchToolsExtension } from "./extensions/research-tools.js";
 import { createTemporalGuardrailExtension } from "./extensions/temporal-guardrail.js";
@@ -250,12 +254,9 @@ export async function runResearchSession(
 
     if (mode === "report") {
       const compiledPkg = latestContextPackage as ContextPackage | null;
-      const reportPath =
-        options.outputPath ??
-        path.posix.join("reports", `${company.ticker}_${asOfDate.toISOString().slice(0, 10)}.md`);
-      const persistedReportPath = path.isAbsolute(reportPath)
-        ? path.relative(cwd, reportPath).split(path.sep).join("/")
-        : reportPath.split(path.sep).join("/");
+      const defaultRelPath = path.posix.join("reports", `${company.ticker}_${asOfDate.toISOString().slice(0, 10)}.md`);
+      const fsOutputPath = options.outputPath ? path.resolve(cwd, options.outputPath) : path.resolve(cwd, defaultRelPath);
+      const persistedReportPath = toPortableReportPath(fsOutputPath, cwd);
 
       const insertRes = await pool.query<{ id: string }>(
         `INSERT INTO reports (company_id, as_of_date, model_id, prompt_version, markdown_content, report_path, verification_status)
@@ -279,7 +280,8 @@ export async function runResearchSession(
 
       verification = await verifyAndFinalizeReport(pool, {
         reportId,
-        outputPath: path.isAbsolute(reportPath) ? reportPath : path.resolve(cwd, reportPath),
+        outputPath: fsOutputPath,
+        persistedReportPath,
       });
       finalMarkdown = verification.finalMarkdown;
 

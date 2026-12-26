@@ -122,9 +122,19 @@ function collectValuationRefNumbers(valuations: ValuationModelResult[]) {
   return { absolute, percent, availableCases };
 }
 
+export function toPortableReportPath(filePath: string, cwd = process.cwd()): string | null {
+  const root = path.resolve(cwd);
+  const abs = path.resolve(root, filePath);
+  const rel = path.relative(root, abs);
+  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
+    return null;
+  }
+  return rel.split(path.sep).join("/");
+}
+
 export async function verifyAndFinalizeReport(
   pool: Pool,
-  options: { reportId: number; outputPath?: string },
+  options: { reportId: number; outputPath?: string; persistedReportPath?: string | null },
 ): Promise<VerificationSummary> {
   const reportRes = await pool.query<{
     id: string;
@@ -478,15 +488,35 @@ export async function verifyAndFinalizeReport(
   }
 
   const finalMarkdown = `${mutableLines.join("\n").trim()}\n${auditLines.join("\n")}\n${appendixLines.join("\n")}\n`;
-  const resolvedPath = options.outputPath ?? reportRow.report_path ?? null;
-  if (resolvedPath) {
-    await mkdir(path.dirname(resolvedPath), { recursive: true });
-    await writeFile(resolvedPath, finalMarkdown, "utf8");
+  const fsWritePath = options.outputPath
+    ? path.resolve(process.cwd(), options.outputPath)
+    : reportRow.report_path
+      ? path.isAbsolute(reportRow.report_path)
+        ? reportRow.report_path
+        : path.resolve(process.cwd(), reportRow.report_path)
+      : null;
+
+  if (fsWritePath) {
+    await mkdir(path.dirname(fsWritePath), { recursive: true });
+    await writeFile(fsWritePath, finalMarkdown, "utf8");
   }
+
+  // Keep reports.report_path portable (workspace-relative POSIX path) and never overwrite it with
+  // a machine-specific absolute path (e.g., os.tmpdir() outputs or resolved cwd paths).
+  const dbReportPath =
+    options.persistedReportPath !== undefined
+      ? options.persistedReportPath === null
+        ? null
+        : toPortableReportPath(options.persistedReportPath)
+      : options.outputPath
+        ? toPortableReportPath(options.outputPath)
+        : reportRow.report_path
+          ? (toPortableReportPath(reportRow.report_path) ?? reportRow.report_path)
+          : null;
 
   await pool.query(
     "UPDATE reports SET markdown_content = $2, report_path = COALESCE($3, report_path), verification_status = $4 WHERE id = $1",
-    [options.reportId, finalMarkdown, resolvedPath, verificationStatus],
+    [options.reportId, finalMarkdown, dbReportPath, verificationStatus],
   );
 
   const logRes = await pool.query<{ id: string }>(
@@ -531,6 +561,6 @@ export async function verifyAndFinalizeReport(
     tierViolations,
     blockedSamples,
     finalMarkdown,
-    reportPath: resolvedPath,
+    reportPath: dbReportPath ?? reportRow.report_path ?? null,
   };
 }

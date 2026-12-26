@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { writeFile } from "node:fs/promises";
+import path from "node:path";
 import { Pool } from "pg";
 import { loadConfig } from "../src/config.js";
 import { ContextCompiler } from "../src/modules/context-builder/compiler.js";
@@ -45,14 +47,45 @@ const CLONE_TABLES = [
   { table: "episodic_memory", cols: ["id", "company_id", "report_id", "as_of_date", "memory_type", "key_hypotheses", "watched_signals", "thesis_summary", "created_at"] },
 ] as const;
 
+const SANDBOX_TABLES_REVERSE_FK = [
+  "context_snapshots",
+  "semantic_memory",
+  "episodic_memory",
+  "tool_traces",
+  "ingest_runs",
+  "verification_logs",
+  "reports",
+  "signals",
+  "people_timeline",
+  "financial_metrics",
+  "evidence_chunks",
+  "raw_items",
+  "sources",
+  "companies",
+] as const;
+
+function buildSandboxedDatabaseUrl(baseUrl: string, schemaName: string): string {
+  const parsed = new URL(baseUrl);
+  const existingOptions = parsed.searchParams.get("options") ?? "";
+  const cleanedOptions = existingOptions
+    .replace(/(?:^|\s)-c\s+search_path=\S+/gi, "")
+    .replace(/(?:^|\s)--search_path=\S+/gi, "")
+    .trim();
+  const nextOptions = cleanedOptions
+    ? `${cleanedOptions} -c search_path=${schemaName},public`
+    : `-c search_path=${schemaName},public`;
+  parsed.searchParams.set("options", nextOptions);
+  return parsed.toString();
+}
+
 async function main() {
   const cfg = loadConfig();
   const readPool = new Pool({ connectionString: cfg.databaseUrl });
-  const tempSchema = `backtest_sandbox_${Date.now()}`;
+  const tempSchema = `backtest_sandbox_${Date.now()}_${randomUUID().slice(0, 8)}`;
   const sandboxPool = new Pool({
-    connectionString: cfg.databaseUrl,
-    options: `-c search_path=${tempSchema},public`,
+    connectionString: buildSandboxedDatabaseUrl(cfg.databaseUrl, tempSchema),
   });
+  let schemaCreated = false;
 
   try {
     // 1. Read-only snapshot of ingest_runs & corpus distribution from public schema (zero mutation on public)
@@ -108,9 +141,20 @@ async function main() {
     // 2. Clone public fact tables into an isolated ephemeral sandbox schema so signal replay,
     //    ContextCompiler snapshots, and Verifier probes NEVER mutate public rows or sequences.
     await readPool.query(`CREATE SCHEMA "${tempSchema}"`);
+    schemaCreated = true;
+
+    const schemaCheck = await sandboxPool.query<{ current_schema: string }>(
+      "SELECT current_schema() AS current_schema",
+    );
+    if (schemaCheck.rows[0]?.current_schema !== tempSchema) {
+      throw new Error(
+        `Sandbox isolation check failed: expected current_schema()="${tempSchema}", got "${schemaCheck.rows[0]?.current_schema ?? "null"}". Aborting before touching any tables.`,
+      );
+    }
+
     await runMigrations(sandboxPool);
     await sandboxPool.query(
-      `TRUNCATE TABLE context_snapshots, semantic_memory, episodic_memory, tool_traces, ingest_runs, verification_logs, reports, signals, people_timeline, financial_metrics, evidence_chunks, raw_items, sources, companies RESTART IDENTITY`,
+      `TRUNCATE TABLE ${SANDBOX_TABLES_REVERSE_FK.map((t) => `"${tempSchema}".${t}`).join(", ")} RESTART IDENTITY`,
     );
     for (const spec of CLONE_TABLES) {
       const colList = spec.cols.join(", ");
@@ -261,35 +305,55 @@ async function main() {
       getSignals(sandboxPool, { ticker: "NVDA", asOfDate: T2, limit: 50 }),
     ]);
 
+    // 1) Financial metrics leakage & visibility checks across ALL returned rows at BOTH T1 and T2
+    const t1LeakedFinancials = finT1.metrics.filter((m) => Date.parse(m.disclosedAt) > T1.getTime()).length;
+    const t2LeakedFinancials = finT2.metrics.filter((m) => Date.parse(m.disclosedAt) > T2.getTime()).length;
+    const t1ContainsFy2027Q3 = finT1.metrics.some((m) => m.fiscalPeriod === "FY2027-Q3");
+    const t2ContainsFy2027Q3 = finT2.metrics.some((m) => m.fiscalPeriod === "FY2027-Q3");
+
+    // 2) Evidence search leakage checks at BOTH T1 and T2
     const t1LeakedEv = evT1.filter((e) => Date.parse(e.publishedAt) > T1.getTime()).length;
+    const t2LeakedEv = evT2.filter((e) => Date.parse(e.publishedAt) > T2.getTime()).length;
 
-    // Verify both disclosedAt AND linked raw_items.published_at <= T1 for peopleT1
-    const peopleRawIds = peopleT1.map((p) => p.rawItemId).filter((id): id is number => id !== null);
-    let t1LeakedPeopleLinkedRaw = 0;
-    if (peopleRawIds.length > 0) {
-      const linkedCheck = await sandboxPool.query<{ c: number }>(
-        `SELECT COUNT(*)::int AS c FROM raw_items WHERE id = ANY($1::bigint[]) AND published_at > $2::timestamptz`,
-        [peopleRawIds, T1.toISOString()],
-      );
-      t1LeakedPeopleLinkedRaw = linkedCheck.rows[0]!.c;
-    }
-    const t1LeakedPeople =
-      peopleT1.filter((p) => Date.parse(p.disclosedAt) > T1.getTime()).length + t1LeakedPeopleLinkedRaw;
+    // 3) People timeline checks: BOTH disclosedAt AND linked raw_items.published_at <= cutoff at BOTH T1 and T2
+    const countLeakedPeople = async (
+      rows: Awaited<ReturnType<typeof getPeopleChanges>>,
+      cutoff: Date,
+    ): Promise<number> => {
+      const rawIds = rows.map((p) => p.rawItemId).filter((id): id is number => id !== null);
+      let leakedLinkedRaw = 0;
+      if (rawIds.length > 0) {
+        const linkedCheck = await sandboxPool.query<{ c: number }>(
+          `SELECT COUNT(*)::int AS c FROM raw_items WHERE id = ANY($1::bigint[]) AND published_at > $2::timestamptz`,
+          [rawIds, cutoff.toISOString()],
+        );
+        leakedLinkedRaw = linkedCheck.rows[0]!.c;
+      }
+      return rows.filter((p) => Date.parse(p.disclosedAt) > cutoff.getTime()).length + leakedLinkedRaw;
+    };
+    const [t1LeakedPeople, t2LeakedPeople] = await Promise.all([
+      countLeakedPeople(peopleT1, T1),
+      countLeakedPeople(peopleT2, T2),
+    ]);
 
-    // Verify both asOfDate AND eventWindowEnd <= T1 for sigT1
+    // 4) Signals checks: BOTH asOfDate AND eventWindowEnd <= cutoff at BOTH T1 and T2
     const t1LeakedSignals = sigT1.filter(
       (s) => Date.parse(s.asOfDate) > T1.getTime() || Date.parse(s.eventWindowEnd) > T1.getTime(),
     ).length;
+    const t2LeakedSignals = sigT2.filter(
+      (s) => Date.parse(s.asOfDate) > T2.getTime() || Date.parse(s.eventWindowEnd) > T2.getTime(),
+    ).length;
 
-    // ContextCompiler check at BOTH T1 and T2 (inside isolated sandbox)
+    // 5) ContextCompiler checks at BOTH T1 and T2 (inside isolated sandbox)
     const compiler = new ContextCompiler(sandboxPool);
     const [ctxT1, ctxT2] = await Promise.all([
       compiler.compile({ runId: randomUUID(), company: nvda, asOfDate: T1 }),
       compiler.compile({ runId: randomUUID(), company: nvda, asOfDate: T2 }),
     ]);
-    const ctxLeakedEv = ctxT1.retainedEvidence.filter((e) => Date.parse(e.publishedAt) > T1.getTime()).length;
+    const ctxT1LeakedEv = ctxT1.retainedEvidence.filter((e) => Date.parse(e.publishedAt) > T1.getTime()).length;
+    const ctxT2LeakedEv = ctxT2.retainedEvidence.filter((e) => Date.parse(e.publishedAt) > T2.getTime()).length;
 
-    // Verifier citation probe using a real December NVDA chunk at BOTH T1 (must block) and T2 (must pass)
+    // 6) Verifier citation probe using a real December NVDA chunk at BOTH T1 (must block) and T2 (must pass)
     const decChunk = evT2.find((e) => Date.parse(e.publishedAt) > T1.getTime());
     let verifierBlockedAtT1 = false;
     let verifierAllowedAtT2 = false;
@@ -318,6 +382,27 @@ async function main() {
       verifierAllowedAtT2 = vT2.verificationStatus === "passed" && vT2.citationCoverage === 1;
     }
 
+    const assertionFailures: string[] = [];
+    if (t1LeakedFinancials !== 0) assertionFailures.push(`t1LeakedFinancials=${t1LeakedFinancials}`);
+    if (t2LeakedFinancials !== 0) assertionFailures.push(`t2LeakedFinancials=${t2LeakedFinancials}`);
+    if (t1ContainsFy2027Q3) assertionFailures.push("FY2027-Q3 leaked into T1 financials");
+    if (!t2ContainsFy2027Q3) assertionFailures.push("FY2027-Q3 missing from T2 financials");
+    if (t1LeakedEv !== 0) assertionFailures.push(`t1LeakedEvidence=${t1LeakedEv}`);
+    if (t2LeakedEv !== 0) assertionFailures.push(`t2LeakedEvidence=${t2LeakedEv}`);
+    if (totalEvCounts.rows[0]!.t2_total <= totalEvCounts.rows[0]!.t1_total) {
+      assertionFailures.push("Expected totalDbChunksAtT2 > totalDbChunksAtT1");
+    }
+    if (t1LeakedPeople !== 0) assertionFailures.push(`t1LeakedPeople=${t1LeakedPeople}`);
+    if (t2LeakedPeople !== 0) assertionFailures.push(`t2LeakedPeople=${t2LeakedPeople}`);
+    if (t1LeakedSignals !== 0) assertionFailures.push(`t1LeakedSignals=${t1LeakedSignals}`);
+    if (t2LeakedSignals !== 0) assertionFailures.push(`t2LeakedSignals=${t2LeakedSignals}`);
+    if (sigT2.length <= sigT1.length) assertionFailures.push("Expected signalsCountAtT2 > signalsCountAtT1");
+    if (ctxT1LeakedEv !== 0) assertionFailures.push(`contextSnapshotT1Leaked=${ctxT1LeakedEv}`);
+    if (ctxT2LeakedEv !== 0) assertionFailures.push(`contextSnapshotT2Leaked=${ctxT2LeakedEv}`);
+    if (verifierProbeChunkId === null) assertionFailures.push("No December NVDA chunk found for verifier probe");
+    if (!verifierBlockedAtT1) assertionFailures.push("Verifier failed to block December citation at T1");
+    if (!verifierAllowedAtT2) assertionFailures.push("Verifier failed to allow December citation at T2");
+
     const output = {
       generatedAt: new Date().toISOString(),
       sandboxedExecution: true,
@@ -330,6 +415,14 @@ async function main() {
         ticker: "NVDA",
         T1: T1.toISOString(),
         T2: T2.toISOString(),
+        assertionsPassed: assertionFailures.length === 0,
+        assertionFailures,
+        qtdRevenueRowsAtT1: finT1.metrics.length,
+        qtdRevenueRowsAtT2: finT2.metrics.length,
+        t1LeakedFinancials,
+        t2LeakedFinancials,
+        t1ContainsFy2027Q3,
+        t2ContainsFy2027Q3,
         latestQtdRevenueAtT1: finT1.metrics[0]
           ? {
               fiscalPeriod: finT1.metrics[0].fiscalPeriod,
@@ -351,25 +444,46 @@ async function main() {
         searchedEvidenceSampleAtT1: evT1.length,
         searchedEvidenceSampleAtT2: evT2.length,
         t1LeakedEvidence: t1LeakedEv,
+        t2LeakedEvidence: t2LeakedEv,
         peopleCountAtT1: peopleT1.length,
         peopleCountAtT2: peopleT2.length,
         t1LeakedPeople,
+        t2LeakedPeople,
         signalsCountAtT1: sigT1.length,
         signalsCountAtT2: sigT2.length,
         t1LeakedSignals,
+        t2LeakedSignals,
         contextSnapshotT1Retained: ctxT1.retainedEvidence.length,
         contextSnapshotT2Retained: ctxT2.retainedEvidence.length,
-        contextSnapshotT1Leaked: ctxLeakedEv,
+        contextSnapshotT1Leaked: ctxT1LeakedEv,
+        contextSnapshotT2Leaked: ctxT2LeakedEv,
         verifierProbeChunkId,
         verifierBlockedAtT1,
         verifierAllowedAtT2,
       },
     };
 
-    console.log(JSON.stringify(output, null, 2));
+    const jsonText = `${JSON.stringify(output, null, 2)}\n`;
+    const outIdx = process.argv.indexOf("--out");
+    if (outIdx !== -1 && process.argv[outIdx + 1]) {
+      const outPath = path.resolve(process.cwd(), process.argv[outIdx + 1]!);
+      await writeFile(outPath, jsonText, "utf8");
+    }
+    console.log(jsonText.trimEnd());
+
+    if (assertionFailures.length > 0) {
+      throw new Error(`Anti-leakage backtest assertions failed: ${assertionFailures.join("; ")}`);
+    }
   } finally {
     await sandboxPool.end();
-    await readPool.query(`DROP SCHEMA IF EXISTS "${tempSchema}" CASCADE`).catch(() => {});
+    if (schemaCreated) {
+      try {
+        await readPool.query(`DROP SCHEMA IF EXISTS "${tempSchema}" CASCADE`);
+      } catch (cleanupErr) {
+        console.error(`Failed to drop sandbox schema "${tempSchema}":`, cleanupErr);
+        process.exitCode = 1;
+      }
+    }
     await readPool.end();
   }
 }

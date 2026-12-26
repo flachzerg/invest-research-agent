@@ -71,14 +71,14 @@ We replayed four weekly historical cutoffs (`2026-12-04`, `2026-12-11`, `2026-12
 
 Executed directly on real `NVDA` records inside the isolated backtest sandbox comparing **`T1 = 2026-11-30T23:59:59.999Z`** against **`T2 = 2026-12-25T23:59:59.999Z`**:
 
-| Check Dimension | Measured `T1 = 2026-11-30` | Measured `T2 = 2026-12-25` | T1 Leakage |
+| Check Dimension | Measured `T1 = 2026-11-30` | Measured `T2 = 2026-12-25` | T1 / T2 Leakage |
 | :--- | :--- | :--- | :---: |
-| Latest QTD Revenue (`queryFinancialTrends`) | **`FY2027-Q2`** (`period_end = 2026-07-26`, `filed_date = 2026-08-26`, `$96.221B`) | **`FY2027-Q3`** (`period_end = 2026-10-25`, `filed_date = 2026-12-09`, `$115.844B`) | **0** |
-| Evidence Pool (`totalDbChunks` / `searchEvidence` top-80 sample) | 1,568 DB chunks / 80 sampled, **0** with `published_at > T1` | 2,263 DB chunks / 80 sampled | **0** |
-| Leadership Changes (`getPeopleChanges`, checking `disclosed_at` & linked `raw_items.published_at`) | 7 rows (all Jan–Nov 23, 2026), **0** leaked | 7 rows | **0** |
-| Active Signals (`getSignals`, checking `as_of_date` & `event_window_end`) | 0 signals (all 4 replay cutoffs are in Dec 2026) | 10 NVDA signals across Dec 4–25 | **0** |
-| Context Compiler (`ContextCompiler.compile`) | 12 retained chunks, **0** with `published_at > T1` | 12 retained chunks | **0** |
-| Verifier Citation Probe (`[ev:1]`, Dec 9 10-Q) | **Blocked** (`invalid_citation`, `citationCoverage = 0`) | **Allowed** (`passed`, `citationCoverage = 1`) | **Blocked** |
+| QTD Revenue (`queryFinancialTrends`, all returned rows checked) | 5 rows, latest **`FY2027-Q2`** (`period_end = 2026-07-26`, `filed_date = 2026-08-26`, `$96.221B`, `FY2027-Q3` absent) | 6 rows, latest **`FY2027-Q3`** (`period_end = 2026-10-25`, `filed_date = 2026-12-09`, `$115.844B`, `FY2027-Q3` present) | **0 / 0** |
+| Evidence Pool (`totalDbChunks` / `searchEvidence` top-80 sample) | 1,568 DB chunks / 80 sampled, **0** with `published_at > T1` | 2,263 DB chunks / 80 sampled, **0** with `published_at > T2` | **0 / 0** |
+| Leadership Changes (`getPeopleChanges`, checking `disclosed_at` & linked `raw_items.published_at`) | 7 rows (all Jan–Nov 23, 2026), **0** leaked | 7 rows, **0** leaked | **0 / 0** |
+| Active Signals (`getSignals`, checking `as_of_date` & `event_window_end`) | 0 signals (all 4 replay cutoffs are in Dec 2026), **0** leaked | 10 NVDA signals across Dec 4–25, **0** leaked | **0 / 0** |
+| Context Compiler (`ContextCompiler.compile`) | 12 retained chunks, **0** with `published_at > T1` | 12 retained chunks, **0** with `published_at > T2` | **0 / 0** |
+| Verifier Citation Probe (`[ev:1]`, Dec 9 10-Q) | **Blocked** (`invalid_citation`, `citationCoverage = 0`) | **Allowed** (`passed`, `citationCoverage = 1`) | **Pass** |
 
 > **Key Look-Ahead Proof**: `NVDA FY2027-Q3` ended on **`2026-10-25`** (36 days *before* `T1 = 2026-11-30`), yet its SEC Form 10-Q was not filed until **`2026-12-09`** (9 days *after* `T1`). Filtering strictly by `disclosed_at <= :as_of_date` prevented unfiled quarterly earnings from leaking into `T1`.
 

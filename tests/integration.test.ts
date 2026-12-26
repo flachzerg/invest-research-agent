@@ -17,15 +17,31 @@ import { createAssistantMessageEventStream, type AssistantMessage, type Model, t
 const SCHEMA = `test_integ_${Date.now()}`;
 const cfg = loadConfig();
 
+function buildSandboxedDatabaseUrl(baseUrl: string, schemaName: string): string {
+  const parsed = new URL(baseUrl);
+  const existing = (parsed.searchParams.get("options") ?? "")
+    .replace(/(?:^|\s)-c\s+search_path=\S+/gi, "")
+    .replace(/(?:^|\s)--search_path=\S+/gi, "")
+    .trim();
+  parsed.searchParams.set(
+    "options",
+    existing ? `${existing} -c search_path=${schemaName},public` : `-c search_path=${schemaName},public`,
+  );
+  return parsed.toString();
+}
+
 describe("PostgreSQL + Pi Headless Runtime Integration", () => {
   const adminPool = new Pool({ connectionString: cfg.databaseUrl });
   const pool = new Pool({
-    connectionString: cfg.databaseUrl,
-    options: `-c search_path=${SCHEMA},public`,
+    connectionString: buildSandboxedDatabaseUrl(cfg.databaseUrl, SCHEMA),
   });
 
   beforeAll(async () => {
     await adminPool.query(`CREATE SCHEMA IF NOT EXISTS "${SCHEMA}"`);
+    const cur = await pool.query<{ s: string }>("SELECT current_schema() AS s");
+    if (cur.rows[0]?.s !== SCHEMA) {
+      throw new Error(`Expected test schema "${SCHEMA}", got "${cur.rows[0]?.s}"`);
+    }
     await runMigrations(pool);
   });
 
@@ -330,9 +346,39 @@ describe("PostgreSQL + Pi Headless Runtime Integration", () => {
     expect(sessionRes.markdown).toContain("## 幻觉自查统计");
     expect(sessionRes.markdown).toContain("## 证据附录");
 
-    // Re-verify idempotently
-    const reVerified = await verifyAndFinalizeReport(pool, { reportId: sessionRes.reportId! });
+    // 5. DB reports.report_path MUST never store a machine-specific absolute filesystem path
+    const persistedPathRow = await pool.query<{ report_path: string | null }>(
+      "SELECT report_path FROM reports WHERE id = $1",
+      [sessionRes.reportId!],
+    );
+    expect(persistedPathRow.rows[0]!.report_path).toBeNull();
+
+    // Workspace-internal absolute outputPath must normalize to portable POSIX relative path in DB
+    const relOutPath = path.join(process.cwd(), "reports", ".tmp-verify-path-test.md");
+    const relVerified = await verifyAndFinalizeReport(pool, {
+      reportId: sessionRes.reportId!,
+      outputPath: relOutPath,
+    });
+    expect(relVerified.reportPath).toBe("reports/.tmp-verify-path-test.md");
+    const relPathRow = await pool.query<{ report_path: string | null }>(
+      "SELECT report_path FROM reports WHERE id = $1",
+      [sessionRes.reportId!],
+    );
+    expect(relPathRow.rows[0]!.report_path).toBe("reports/.tmp-verify-path-test.md");
+    const { unlink } = await import("node:fs/promises");
+    await unlink(relOutPath).catch(() => {});
+
+    // Re-verify idempotently with external tmp outputPath must NOT overwrite portable DB path
+    const reVerified = await verifyAndFinalizeReport(pool, {
+      reportId: sessionRes.reportId!,
+      outputPath: path.join(os.tmpdir(), "invest-research-test-nvda-reverify.md"),
+    });
     expect(reVerified.quotePassRate).toBe(1);
+    const preservedPathRow = await pool.query<{ report_path: string | null }>(
+      "SELECT report_path FROM reports WHERE id = $1",
+      [sessionRes.reportId!],
+    );
+    expect(preservedPathRow.rows[0]!.report_path).toBe("reports/.tmp-verify-path-test.md");
 
     // Empty AND abstain-only reports MUST fail verification (never 0/0 = 100% passed)
     for (const [label, body] of [

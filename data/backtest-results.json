@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-26T05:54:23.988Z",
+  "generatedAt": "2026-12-26T06:12:00.810Z",
   "sandboxedExecution": true,
   "ingestRuns": [
     {
@@ -735,6 +735,14 @@
     "ticker": "NVDA",
     "T1": "2026-11-30T23:59:59.999Z",
     "T2": "2026-12-25T23:59:59.999Z",
+    "assertionsPassed": true,
+    "assertionFailures": [],
+    "qtdRevenueRowsAtT1": 5,
+    "qtdRevenueRowsAtT2": 6,
+    "t1LeakedFinancials": 0,
+    "t2LeakedFinancials": 0,
+    "t1ContainsFy2027Q3": false,
+    "t2ContainsFy2027Q3": true,
     "latestQtdRevenueAtT1": {
       "fiscalPeriod": "FY2027-Q2",
       "periodEnd": "2026-07-26",
@@ -752,15 +760,19 @@
     "searchedEvidenceSampleAtT1": 80,
     "searchedEvidenceSampleAtT2": 80,
     "t1LeakedEvidence": 0,
+    "t2LeakedEvidence": 0,
     "peopleCountAtT1": 7,
     "peopleCountAtT2": 7,
     "t1LeakedPeople": 0,
+    "t2LeakedPeople": 0,
     "signalsCountAtT1": 0,
     "signalsCountAtT2": 10,
     "t1LeakedSignals": 0,
+    "t2LeakedSignals": 0,
     "contextSnapshotT1Retained": 12,
     "contextSnapshotT2Retained": 12,
     "contextSnapshotT1Leaked": 0,
+    "contextSnapshotT2Leaked": 0,
     "verifierProbeChunkId": 1,
     "verifierBlockedAtT1": true,
     "verifierAllowedAtT2": true
