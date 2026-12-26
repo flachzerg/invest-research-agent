@@ -48,6 +48,8 @@ export interface ParsedYouTubeVideo {
   videoId: string;
   title: string;
   author: string;
+  firstPublishedAt: string;
+  updatedAt: string | null;
   publishedAt: string;
   url: string;
   description: string;
@@ -72,9 +74,21 @@ export function parseYouTubeAtomXml(xml: string): ParsedYouTubeVideo[] {
 
     const authorObj = entry.author as Record<string, unknown> | undefined;
     const author = stripHtmlToText(textOf(authorObj?.name ?? entry.author)) || "YouTube Channel";
-    const pubRaw = textOf(entry.published) || textOf(entry.updated);
-    const pubDate = pubRaw ? new Date(pubRaw) : new Date();
-    const publishedAt = Number.isNaN(pubDate.getTime()) ? new Date().toISOString() : pubDate.toISOString();
+    const pubRaw = textOf(entry.published);
+    const updRaw = textOf(entry.updated);
+    const pubDate = pubRaw ? new Date(pubRaw) : null;
+    const updDate = updRaw ? new Date(updRaw) : null;
+    const validPub = pubDate && !Number.isNaN(pubDate.getTime()) ? pubDate : null;
+    const validUpd = updDate && !Number.isNaN(updDate.getTime()) ? updDate : null;
+    const firstPublishedAt = (validPub ?? validUpd ?? new Date()).toISOString();
+    const updatedAt = validUpd ? validUpd.toISOString() : null;
+    // Atom feed serves current title/description; use max(published, updated) so revised descriptions
+    // never leak into historical point-in-time queries before the revision date.
+    const effectiveDate =
+      validUpd && (!validPub || validUpd.getTime() > validPub.getTime())
+        ? validUpd
+        : (validPub ?? new Date());
+    const publishedAt = effectiveDate.toISOString();
 
     const linkField = asArray(entry.link).find(
       (l) => typeof l === "object" && l !== null && typeof (l as Record<string, unknown>)["@_href"] === "string",
@@ -86,7 +100,7 @@ export function parseYouTubeAtomXml(xml: string): ParsedYouTubeVideo[] {
     const mediaGroup = entry["media:group"] as Record<string, unknown> | undefined;
     const description = stripHtmlToText(textOf(mediaGroup?.["media:description"]) || textOf(entry.summary));
 
-    videos.push({ videoId, title, author, publishedAt, url, description });
+    videos.push({ videoId, title, author, firstPublishedAt, updatedAt, publishedAt, url, description });
   }
 
   return videos;
@@ -162,7 +176,8 @@ export class YouTubeAdapter implements SourceAdapter {
       if (!ch.channelId) continue;
       const chTickers = (ch.tickers ?? []).map((t) => t.toUpperCase());
       if (chTickers.length > 0 && !chTickers.some((t) => targetTickers.has(t))) continue;
-      const isOfficialChannel = typeof ch.official === "boolean" ? ch.official : chTickers.length === 1;
+      // Official channel attribution must be explicitly opted in (default false) to avoid misclassifying third-party single-ticker channels.
+      const isOfficialChannel = ch.official === true;
 
       const feedUrl = `${source.url}?channel_id=${encodeURIComponent(ch.channelId)}`;
       try {
@@ -178,17 +193,17 @@ export class YouTubeAdapter implements SourceAdapter {
         for (const v of videos) {
           const transcriptRec = transcripts[v.videoId];
           const transcript = transcriptRec?.text?.trim() ?? "";
-          // Prevent backdating post-published transcripts onto the video's original upload timestamp:
-          // when a transcript is attached, effective availability is max(video.publishedAt, transcriptAvailableAt).
+          // Effective availability timestamp = max(video.firstPublishedAt, video.updatedAt, transcriptAvailableAt).
           const transcriptAvailableAt = transcript
             ? (transcriptRec?.availableAt ?? new Date().toISOString())
             : null;
-          const videoPubMs = Date.parse(v.publishedAt);
-          const availMs = transcriptAvailableAt ? Date.parse(transcriptAvailableAt) : Number.NaN;
+          const candidateMs = [
+            Date.parse(v.firstPublishedAt),
+            v.updatedAt ? Date.parse(v.updatedAt) : Number.NaN,
+            transcriptAvailableAt ? Date.parse(transcriptAvailableAt) : Number.NaN,
+          ].filter((ms) => Number.isFinite(ms));
           const effectivePublishedAt =
-            Number.isFinite(availMs) && (!Number.isFinite(videoPubMs) || availMs > videoPubMs)
-              ? new Date(availMs).toISOString()
-              : v.publishedAt;
+            candidateMs.length > 0 ? new Date(Math.max(...candidateMs)).toISOString() : v.publishedAt;
 
           if (ctx.since && new Date(effectivePublishedAt) < ctx.since) continue;
 
@@ -217,8 +232,10 @@ export class YouTubeAdapter implements SourceAdapter {
               channelName: ch.name,
               channelId: ch.channelId,
               isOfficialChannel,
+              officialTickers: isOfficialChannel ? chTickers : [],
               hasTranscript: Boolean(transcript),
-              videoPublishedAt: v.publishedAt,
+              videoPublishedAt: v.firstPublishedAt,
+              videoUpdatedAt: v.updatedAt,
               transcriptAvailableAt,
             },
           });

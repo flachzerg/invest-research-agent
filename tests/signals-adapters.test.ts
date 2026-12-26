@@ -432,4 +432,299 @@ describe("Multi-Source Adapters & 4-Type Signal Engine", () => {
     const xRun = await runIngestion(pool, { tickers: ["NVDA"], adapters: [missingX], fetchImpl: ytFetch });
     expect(xRun.errors.some((e) => e.includes("no configured feeds and no local snapshot"))).toBe(true);
   });
+
+  it("protects official SEC XBRL metrics from Yahoo snapshot overwrite and deduplicates named vs placeholder 8-K 5.02 and legacy SEC hashes", async () => {
+    const { queryFinancialTrends } = await import("../src/modules/data-engine/storage/queries.js");
+    const snapFile = path.join(tmpDir, "sec-priority.json");
+    const accnNamed = "0001045810-26-000888";
+    const accnLegacy = "0001045810-26-000889";
+    const accnFin = "0001045810-26-000052";
+
+    // Seed a legacy main-style body-hashed SEC raw_item to verify upgrade dedup
+    const secSrc = await pool.query<{ id: string }>("SELECT id FROM sources WHERE source_type = 'sec_edgar' LIMIT 1");
+    const secSrcId = Number(secSrc.rows[0]!.id);
+    await pool.query(
+      `INSERT INTO raw_items (source_id, external_id, content_hash, event_cluster_id, title, author, published_at, url, body_text)
+       VALUES ($1, $2, 'legacy-main-body-hash-889', $3, 'NVDA SEC 8-K filed 2026-02-01', 'NVIDIA Corporation',
+               '2026-02-01T21:00:00Z'::timestamptz, 'https://www.sec.gov/Archives/edgar/data/1045810/legacy889.htm', 'Legacy body text')`,
+      [secSrcId, accnLegacy, `sec:NVDA:${accnLegacy}`],
+    );
+
+    await writeFile(
+      snapFile,
+      JSON.stringify({
+        filings: [
+          {
+            ticker: "NVDA",
+            form: "8-K",
+            accessionNo: accnNamed,
+            filedDate: "2026-01-23",
+            acceptedAt: "2026-01-23T21:00:00.000Z",
+            items: "5.02",
+            url: `https://www.sec.gov/Archives/edgar/data/1045810/${accnNamed.replace(/-/g, "")}/nvda-8k.htm`,
+            summaryText: "NVDA Form 8-K Item 5.02: Persis Drell resigned from the Board of Directors.",
+          },
+          {
+            ticker: "NVDA",
+            form: "8-K",
+            accessionNo: accnLegacy,
+            filedDate: "2026-02-01",
+            acceptedAt: "2026-02-01T21:00:00.000Z",
+            url: "https://www.sec.gov/Archives/edgar/data/1045810/legacy889.htm",
+            summaryText: "Updated snapshot text for legacy filing.",
+          },
+        ],
+        metrics: [
+          {
+            companyTicker: "NVDA",
+            metricName: "revenue",
+            periodType: "QTD",
+            fiscalPeriod: "FY2027-Q1",
+            periodStart: "2026-01-26",
+            periodEnd: "2026-04-26",
+            filedDate: "2026-05-20",
+            acceptedAt: null,
+            disclosedAt: "2026-05-20T23:59:59.000Z",
+            value: 80_000_000_000,
+            unit: "USD",
+            xbrlTag: "yahoo-finance:OperatingRevenue",
+            frame: "CY2026Q1",
+            filingType: "10-Q",
+            accessionNo: accnFin,
+            isAmended: false,
+            sourceUrl: "https://finance.yahoo.com/quote/NVDA/financials/",
+          },
+        ],
+        peopleEvents: [
+          {
+            companyTicker: "NVDA",
+            personName: "Persis Drell",
+            role: "Director",
+            changeType: "executive_disclosure_8k_502",
+            eventDate: "2026-01-23",
+            disclosedAt: "2026-01-23T21:00:00.000Z",
+            evidenceTier: 1,
+            status: "confirmed",
+            summary: "Persis Drell resigned from the Board of Directors.",
+            sourceUrl: `https://www.sec.gov/Archives/edgar/data/1045810/${accnNamed.replace(/-/g, "")}/nvda-8k.htm`,
+          },
+        ],
+      }),
+    );
+
+    const liveFetch = (async (url: string | URL) => {
+      const s = String(url);
+      if (s.includes("/submissions/")) {
+        return new Response(
+          JSON.stringify({
+            filings: {
+              recent: {
+                accessionNumber: [accnNamed, accnLegacy],
+                filingDate: ["2026-01-23", "2026-02-01"],
+                acceptanceDateTime: ["2026-01-23T21:00:00.000Z", "2026-02-01T21:00:00.000Z"],
+                form: ["8-K", "8-K"],
+                primaryDocument: ["nvda-8k.htm", "legacy889.htm"],
+                primaryDocDescription: ["Form 8-K", "Form 8-K"],
+                items: [["5.02"], []],
+              },
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          facts: {
+            "us-gaap": {
+              Revenues: {
+                units: {
+                  USD: [
+                    {
+                      start: "2026-01-26",
+                      end: "2026-04-26",
+                      val: 81_615_000_000,
+                      accn: accnFin,
+                      fy: 2027,
+                      fp: "Q1",
+                      form: "10-Q",
+                      filed: "2026-05-20",
+                      frame: "CY2026Q1",
+                    },
+                  ],
+                },
+              },
+            },
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }) as unknown as typeof fetch;
+
+    const offlineFetch = (async () => {
+      throw new Error("offline");
+    }) as unknown as typeof fetch;
+
+    const adapter = new SecEdgarAdapter(snapFile);
+    // 1. Live first: inserts official us-gaap:Revenues (81.615B) + placeholder 8-K 5.02 + dedups legacy 889
+    await runIngestion(pool, { tickers: ["NVDA"], adapters: [adapter], fetchImpl: liveFetch });
+    // 2. Snapshot fallback next: MUST NOT overwrite official XBRL with Yahoo 80B, MUST upgrade placeholder -> Persis Drell
+    await runIngestion(pool, { tickers: ["NVDA"], adapters: [adapter], fetchImpl: offlineFetch });
+    // 3. Live again: MUST NOT re-insert placeholder alongside Persis Drell or duplicate legacy raw_item
+    await runIngestion(pool, { tickers: ["NVDA"], adapters: [adapter], fetchImpl: liveFetch });
+
+    // Verify official XBRL metric stayed intact
+    const trends = await queryFinancialTrends(pool, {
+      ticker: "NVDA",
+      metrics: ["revenue"],
+      periodType: "QTD",
+      asOfDate: new Date("2026-05-25T00:00:00Z"),
+    });
+    const q1 = trends.metrics.find((m) => m.periodEnd === "2026-04-26");
+    expect(q1).toBeDefined();
+    expect(q1!.value).toBe(81_615_000_000);
+    expect(q1!.xbrlTag).toBe("us-gaap:Revenues");
+
+    // Verify Persis Drell replaced placeholder with strictly 1 people_timeline row for that filing
+    const peopleRows = await pool.query<{ person_name: string }>(
+      `SELECT pt.person_name FROM people_timeline pt
+       JOIN raw_items r ON r.id = pt.raw_item_id
+       WHERE r.external_id = $1`,
+      [accnNamed],
+    );
+    expect(peopleRows.rows).toEqual([{ person_name: "Persis Drell" }]);
+
+    // Verify legacy raw_item was NOT duplicated
+    const legacyCount = await pool.query<{ c: string }>(
+      "SELECT count(*)::text AS c FROM raw_items WHERE external_id = $1",
+      [accnLegacy],
+    );
+    expect(Number(legacyCount.rows[0]!.c)).toBe(1);
+  });
+
+  it("enforces owner-company official attribution, Twitter/X executive path, and directional in-window chunk selection", async () => {
+    const msft = await pool.query<{ id: string }>("SELECT id FROM companies WHERE ticker = 'MSFT'");
+    const openai = await pool.query<{ id: string }>("SELECT id FROM companies WHERE ticker = 'OPENAI'");
+    const nvdaBlog = await pool.query<{ id: string }>(
+      "SELECT id FROM sources WHERE source_type = 'rss' AND name = 'NVIDIA Official Blog' LIMIT 1",
+    );
+    const msftId = Number(msft.rows[0]!.id);
+    const openaiId = Number(openai.rows[0]!.id);
+    const nvdaBlogId = Number(nvdaBlog.rows[0]!.id);
+
+    // Cross-company official blog (NVIDIA Official Blog mentioning Microsoft) MUST NOT trigger MSFT management_tone_shift
+    for (const [idx, ts, body] of [
+      [1, "2026-07-05T10:00:00Z", "NVIDIA and Microsoft collaborate on robust confident scaling expansion."],
+      [2, "2026-07-10T10:00:00Z", "NVIDIA praises Microsoft Azure strong breakthrough momentum."],
+      [3, "2026-09-05T10:00:00Z", "NVIDIA discusses cautious Microsoft constraints, headwinds, and bottleneck risk."],
+      [4, "2026-09-10T10:00:00Z", "NVIDIA notes cautious regulatory uncertainty and cost pressure for Microsoft clusters."],
+    ] as const) {
+      const r = await pool.query<{ id: string }>(
+        `INSERT INTO raw_items (source_id, external_id, content_hash, url, title, published_at, body_text)
+         VALUES ($1, $2, $3, $4, 'Cross-company Blog', $5::timestamptz, $6) RETURNING id`,
+        [nvdaBlogId, `xco-${idx}`, `xco-hash-${idx}`, `https://blogs.nvidia.com/xco-${idx}`, ts, body],
+      );
+      await pool.query(
+        `INSERT INTO evidence_chunks (raw_item_id, company_id, location_ref, char_start, char_end, quote_text)
+         VALUES ($1, $2, 'p1', 0, $3, $4)`,
+        [Number(r.rows[0]!.id), msftId, body.length, body],
+      );
+    }
+    const msftSigs = await detectSignals(pool, { ticker: "MSFT", asOfDate: new Date("2026-09-15T23:59:59Z") });
+    expect(msftSigs.some((s) => s.signalType === "management_tone_shift")).toBe(false);
+
+    // Official executive Twitter/X path + directional in-window chunk selection with long body (>8000 chars) and neutral recent filler
+    const xExecSnap = path.join(tmpDir, "x-exec.json");
+    const longPadding = "Neutral operational log sentence for context spacing. ".repeat(160); // > 8400 chars
+    await writeFile(
+      xExecSnap,
+      JSON.stringify({
+        items: [
+          {
+            externalId: "x-oa-b1",
+            author: "@sama",
+            publishedAt: "2026-07-05T10:00:00Z",
+            url: "https://x.com/sama/status/1",
+            bodyText: "OpenAI is confident in scaling robust expansion and record breakthrough momentum.",
+            companyTickersHint: ["OPENAI"],
+            isOfficialExecutive: true,
+            officialTickers: ["OPENAI"],
+          },
+          {
+            externalId: "x-oa-b2",
+            author: "@sama",
+            publishedAt: "2026-07-12T10:00:00Z",
+            url: "https://x.com/sama/status/2",
+            bodyText: "OpenAI commits strong investment and accelerating scaling capacity.",
+            companyTickersHint: ["OPENAI"],
+            isOfficialExecutive: true,
+            officialTickers: ["OPENAI"],
+          },
+          {
+            externalId: "x-oa-r1",
+            author: "@sama",
+            publishedAt: "2026-09-04T10:00:00Z",
+            url: "https://x.com/sama/status/3",
+            bodyText: [
+              "OpenAI notes one opportunity.",
+              "OpenAI remains deeply cautious given macroeconomic headwinds, regulatory constraints, bottleneck volatility, and cost pressure.",
+              longPadding,
+              "Out-of-window post-8000-char cautious headwind constraint risk slowdown pressure.",
+            ].join("\n\n"),
+            companyTickersHint: ["OPENAI"],
+            isOfficialExecutive: true,
+            officialTickers: ["OPENAI"],
+          },
+          {
+            externalId: "x-oa-r2",
+            author: "@gdb",
+            publishedAt: "2026-09-05T10:00:00Z",
+            url: "https://x.com/gdb/status/4",
+            bodyText: "OpenAI flags cautious supply bottleneck, regulatory compliance uncertainty, and headwinds.",
+            companyTickersHint: ["OPENAI"],
+            isOfficialExecutive: true,
+            officialTickers: ["OPENAI"],
+          },
+          // 9 newer neutral executive posts that must NOT crowd out the 2 actually-contributing cautious posts
+          ...Array.from({ length: 9 }, (_, i) => ({
+            externalId: `x-oa-neut-${i}`,
+            author: "@sama",
+            publishedAt: `2026-09-${String(6 + i).padStart(2, "0")}T10:00:00Z`,
+            url: `https://x.com/sama/status/neut-${i}`,
+            bodyText: `OpenAI weekly townhall agenda item number ${i + 1}.`,
+            companyTickersHint: ["OPENAI"],
+            isOfficialExecutive: true,
+            officialTickers: ["OPENAI"],
+          })),
+        ],
+      }),
+    );
+
+    const noopFetch = (async () => new Response("", { status: 200 })) as unknown as typeof fetch;
+    await runIngestion(pool, {
+      tickers: ["OPENAI"],
+      adapters: [new TwitterXAdapter(xExecSnap)],
+      fetchImpl: noopFetch,
+    });
+
+    const oaSigs = await detectSignals(pool, {
+      ticker: "OPENAI",
+      asOfDate: new Date("2026-09-15T23:59:59Z"),
+      toneDeltaThreshold: 0.15,
+    });
+    const oaTone = oaSigs.find((s) => s.signalType === "management_tone_shift");
+    expect(oaTone).toBeDefined();
+    expect((oaTone!.metadata as { delta: number }).delta).toBeLessThan(0);
+    // Contributing cautious posts x-oa-r1 & x-oa-r2 MUST be in evidenceRefs despite 9 newer neutral posts
+    const citedUrls = oaTone!.evidenceRefs.map((r) => r.url);
+    expect(citedUrls).toContain("https://x.com/sama/status/3");
+    expect(citedUrls).toContain("https://x.com/gdb/status/4");
+    // Cited chunk for x-oa-r1 MUST be within [0, 8000) and match cautious direction (not "one opportunity" or post-8000 tail)
+    const r1Ref = oaTone!.evidenceRefs.find((r) => r.url === "https://x.com/sama/status/3")!;
+    const chRow = await pool.query<{ char_start: number; quote_text: string }>(
+      "SELECT char_start, quote_text FROM evidence_chunks WHERE id = $1 AND company_id = $2",
+      [r1Ref.chunkId, openaiId],
+    );
+    expect(chRow.rows[0]!.char_start).toBeLessThan(8000);
+    expect(chRow.rows[0]!.quote_text).toContain("deeply cautious");
+  });
 });

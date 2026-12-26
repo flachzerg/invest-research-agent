@@ -106,16 +106,18 @@ export function computeSignalConfidence(
   return Number((bestCredibilityTier === 4 ? Math.min(raw, clampedTier4Cap) : raw).toFixed(3));
 }
 
+const SCORING_CHAR_LIMIT = 8000;
+
 function buildArticleScoringText(title: string, bodyText: string): string {
   const cleanTitle = title.trim();
   const cleanBody = bodyText.trim();
-  if (!cleanBody) return cleanTitle;
+  if (!cleanBody) return cleanTitle.slice(0, SCORING_CHAR_LIMIT);
   // Avoid double-counting title when body_text begins with the exact title (e.g. YouTube & arXiv adapters)
   const combined =
     cleanTitle && cleanBody.toLowerCase().startsWith(cleanTitle.toLowerCase())
       ? cleanBody
       : `${cleanTitle}\n${cleanBody}`;
-  return combined.slice(0, 8000);
+  return combined.slice(0, SCORING_CHAR_LIMIT);
 }
 
 async function selectBestContributingChunks(
@@ -123,9 +125,12 @@ async function selectBestContributingChunks(
   companyId: number,
   rawItemIds: number[],
   scorer: (text: string) => number,
+  shiftSign: 1 | -1,
 ): Promise<Map<number, { chunkId: number; locationRef: string }>> {
   const result = new Map<number, { chunkId: number; locationRef: string }>();
   if (rawItemIds.length === 0) return result;
+  // Restrict candidate chunks to the exact scored window (char_start < SCORING_CHAR_LIMIT)
+  // so cited chunks always originate from text that participated in article scoring.
   const rows = await pool.query<{
     raw_item_id: string;
     chunk_id: string;
@@ -134,18 +139,21 @@ async function selectBestContributingChunks(
   }>(
     `SELECT ec.raw_item_id, ec.id AS chunk_id, ec.location_ref, ec.quote_text
      FROM evidence_chunks ec
-     WHERE ec.company_id = $1 AND ec.raw_item_id = ANY($2::bigint[])
+     WHERE ec.company_id = $1
+       AND ec.raw_item_id = ANY($2::bigint[])
+       AND ec.char_start < $3
      ORDER BY ec.raw_item_id ASC, ec.id ASC`,
-    [companyId, rawItemIds],
+    [companyId, rawItemIds, SCORING_CHAR_LIMIT],
   );
 
-  const bestScoreByRaw = new Map<number, number>();
+  // Rank chunks by directional alignment with shiftSign (aligned contribution > neutral > opposite)
+  const bestRankByRaw = new Map<number, number>();
   for (const r of rows.rows) {
     const rid = Number(r.raw_item_id);
-    const mag = Math.abs(scorer(r.quote_text));
-    const prev = bestScoreByRaw.get(rid);
-    if (prev === undefined || mag > prev) {
-      bestScoreByRaw.set(rid, mag);
+    const directional = scorer(r.quote_text) * shiftSign;
+    const prev = bestRankByRaw.get(rid);
+    if (prev === undefined || directional > prev) {
+      bestRankByRaw.set(rid, directional);
       result.set(rid, { chunkId: Number(r.chunk_id), locationRef: r.location_ref });
     }
   }
@@ -584,22 +592,46 @@ export async function detectSignals(pool: Pool, options: SignalDetectionOptions)
   const recentSent = sentimentRows.rows.filter((r) => r.window_bucket === "recent");
   const baseSent = sentimentRows.rows.filter((r) => r.window_bucket === "baseline");
   if (recentSent.length >= 3 && baseSent.length >= 2) {
-    const avg = (items: typeof recentSent) =>
-      items.reduce(
-        (sum, item) => sum + computeLexiconSentimentScore(buildArticleScoringText(item.title, item.body_text)),
-        0,
-      ) / items.length;
-    const recentScore = Number(avg(recentSent).toFixed(3));
-    const baselineScore = Number(avg(baseSent).toFixed(3));
+    const scoredRecent = recentSent.map((item) => ({
+      item,
+      score: computeLexiconSentimentScore(buildArticleScoringText(item.title, item.body_text)),
+    }));
+    const recentScore = Number(
+      (scoredRecent.reduce((sum, s) => sum + s.score, 0) / scoredRecent.length).toFixed(3),
+    );
+    const baselineScore = Number(
+      (
+        baseSent.reduce(
+          (sum, item) => sum + computeLexiconSentimentScore(buildArticleScoringText(item.title, item.body_text)),
+          0,
+        ) / baseSent.length
+      ).toFixed(3),
+    );
     const delta = Number((recentScore - baselineScore).toFixed(3));
 
     if (Math.abs(delta) >= sentimentDeltaThreshold) {
-      const topRecent = recentSent.slice(0, 10);
+      const shiftSign: 1 | -1 = delta >= 0 ? 1 : -1;
+      // Prioritize recent articles that actually contribute in the direction of delta
+      const directionalRecent = [...scoredRecent]
+        .sort((a, b) => {
+          const da = a.score * shiftSign;
+          const db = b.score * shiftSign;
+          if (db !== da) return db - da;
+          if (a.item.credibility_tier !== b.item.credibility_tier) {
+            return a.item.credibility_tier - b.item.credibility_tier;
+          }
+          return Date.parse(b.item.published_at) - Date.parse(a.item.published_at);
+        });
+      const positiveContributors = directionalRecent.filter((s) => s.score * shiftSign > 0);
+      const topRecent = (positiveContributors.length > 0 ? positiveContributors : directionalRecent)
+        .slice(0, 10)
+        .map((s) => s.item);
       const bestChunks = await selectBestContributingChunks(
         pool,
         company.id,
         topRecent.map((r) => Number(r.raw_item_id)),
         computeLexiconSentimentScore,
+        shiftSign,
       );
       const bestTier = Math.min(...topRecent.map((r) => r.credibility_tier)) as 1 | 2 | 3 | 4;
       const sourceTypes = Array.from(new Set(topRecent.map((r) => r.source_type)));
@@ -675,10 +707,10 @@ export async function detectSignals(pool: Pool, options: SignalDetectionOptions)
        JOIN sources s ON s.id = r.source_id
        WHERE ec.company_id = $1
          AND (
-           s.source_type = 'sec_edgar'
-           OR (s.source_type = 'rss' AND COALESCE(s.config->>'kind', '') = 'official_blog')
-           OR (s.source_type = 'youtube' AND COALESCE(r.metadata->>'isOfficialChannel', 'false') = 'true')
-           OR (s.source_type = 'twitter_x' AND COALESCE(r.metadata->>'isOfficialExecutive', 'false') = 'true')
+           (s.source_type = 'sec_edgar' AND (r.event_cluster_id LIKE 'sec:' || $3 || ':%' OR r.title LIKE $3 || ' SEC %'))
+           OR (s.source_type = 'rss' AND COALESCE(s.config->>'kind', '') = 'official_blog' AND (s.config->'company_tickers') ? $3)
+           OR (s.source_type = 'youtube' AND COALESCE(r.metadata->>'isOfficialChannel', 'false') = 'true' AND (r.metadata->'officialTickers') ? $3)
+           OR (s.source_type = 'twitter_x' AND COALESCE(r.metadata->>'isOfficialExecutive', 'false') = 'true' AND (r.metadata->'officialTickers') ? $3)
          )
          AND r.published_at <= $2::timestamptz
          AND r.published_at > ($2::timestamptz - INTERVAL '120 days')
@@ -694,28 +726,50 @@ export async function detectSignals(pool: Pool, options: SignalDetectionOptions)
      FROM ranked
      WHERE rn <= 30
      ORDER BY window_bucket, credibility_tier ASC, pub_ts DESC, raw_item_id DESC`,
-    [company.id, asOfIso],
+    [company.id, asOfIso, company.ticker],
   );
 
   const recentTone = toneRows.rows.filter((r) => r.window_bucket === "recent");
   const baseTone = toneRows.rows.filter((r) => r.window_bucket === "baseline");
   if (recentTone.length >= 2 && baseTone.length >= 2) {
-    const avgTone = (items: typeof recentTone) =>
-      items.reduce(
-        (sum, item) => sum + computeManagementToneScore(buildArticleScoringText(item.title, item.body_text)),
-        0,
-      ) / items.length;
-    const recentScore = Number(avgTone(recentTone).toFixed(3));
-    const baselineScore = Number(avgTone(baseTone).toFixed(3));
+    const scoredRecentTone = recentTone.map((item) => ({
+      item,
+      score: computeManagementToneScore(buildArticleScoringText(item.title, item.body_text)),
+    }));
+    const recentScore = Number(
+      (scoredRecentTone.reduce((sum, s) => sum + s.score, 0) / scoredRecentTone.length).toFixed(3),
+    );
+    const baselineScore = Number(
+      (
+        baseTone.reduce(
+          (sum, item) => sum + computeManagementToneScore(buildArticleScoringText(item.title, item.body_text)),
+          0,
+        ) / baseTone.length
+      ).toFixed(3),
+    );
     const delta = Number((recentScore - baselineScore).toFixed(3));
 
     if (Math.abs(delta) >= toneDeltaThreshold) {
-      const topRecent = recentTone.slice(0, 8);
+      const shiftSign: 1 | -1 = delta >= 0 ? 1 : -1;
+      const directionalTone = [...scoredRecentTone].sort((a, b) => {
+        const da = a.score * shiftSign;
+        const db = b.score * shiftSign;
+        if (db !== da) return db - da;
+        if (a.item.credibility_tier !== b.item.credibility_tier) {
+          return a.item.credibility_tier - b.item.credibility_tier;
+        }
+        return Date.parse(b.item.published_at) - Date.parse(a.item.published_at);
+      });
+      const positiveContributors = directionalTone.filter((s) => s.score * shiftSign > 0);
+      const topRecent = (positiveContributors.length > 0 ? positiveContributors : directionalTone)
+        .slice(0, 8)
+        .map((s) => s.item);
       const bestChunks = await selectBestContributingChunks(
         pool,
         company.id,
         topRecent.map((r) => Number(r.raw_item_id)),
         computeManagementToneScore,
+        shiftSign,
       );
       const bestTier = Math.min(...topRecent.map((r) => r.credibility_tier)) as 1 | 2 | 3 | 4;
       const sourceTypes = Array.from(new Set(topRecent.map((r) => r.source_type)));

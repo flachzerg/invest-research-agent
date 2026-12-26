@@ -158,9 +158,10 @@ describe("Signal Confidence & Verifier Parser", () => {
           <yt:videoId>abc123XYZ</yt:videoId>
           <title>NVIDIA GTC Keynote</title>
           <author><name>NVIDIA</name></author>
-          <published>2026-03-18T16:00:00Z</published>
+          <published>2026-03-01T16:00:00Z</published>
+          <updated>2026-04-01T16:00:00Z</updated>
           <link rel="alternate" href="https://www.youtube.com/watch?v=abc123XYZ"/>
-          <media:group><media:description>Blackwell Ultra architecture keynote.</media:description></media:group>
+          <media:group><media:description>Updated April description with new Blackwell Ultra benchmarks.</media:description></media:group>
         </entry>
       </feed>`;
     const vids = parseYouTubeAtomXml(ytXml);
@@ -169,6 +170,9 @@ describe("Signal Confidence & Verifier Parser", () => {
       videoId: "abc123XYZ",
       title: "NVIDIA GTC Keynote",
       author: "NVIDIA",
+      firstPublishedAt: "2026-03-01T16:00:00.000Z",
+      updatedAt: "2026-04-01T16:00:00.000Z",
+      publishedAt: "2026-04-01T16:00:00.000Z",
     });
 
     const arxivXml = `<?xml version="1.0" encoding="UTF-8"?>

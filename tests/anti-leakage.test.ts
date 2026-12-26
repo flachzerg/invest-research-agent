@@ -38,7 +38,7 @@ describe("Point-in-Time Anti-Leakage Isolation (T1 < T2)", () => {
     msftId = msft.id;
 
     const src = await pool.query<{ id: string }>(
-      "SELECT id FROM sources WHERE source_type = 'rss' AND config->>'kind' = 'official_blog' LIMIT 1",
+      "SELECT id FROM sources WHERE source_type = 'rss' AND name = 'Microsoft Official Blog' LIMIT 1",
     );
     rssSourceId = Number(src.rows[0]!.id);
 
@@ -102,10 +102,11 @@ describe("Point-in-Time Anti-Leakage Isolation (T1 < T2)", () => {
       [msftId, T2.toISOString()],
     );
 
-    // Insert T2 future people change (also test linked raw_item published after T1 even if disclosed_at is earlier)
+    // Insert T2 future people change + boundary case where disclosed_at <= T1 < raw_items.published_at
     await pool.query(
       `INSERT INTO people_timeline (company_id, person_name, role, change_type, disclosed_at, evidence_tier, raw_item_id, summary)
-       VALUES ($1, 'Future Executive T2', 'EVP Cloud', 'joined', $2::timestamptz, 1, $3, 'Joined at T2')`,
+       VALUES ($1, 'Future Executive T2', 'EVP Cloud', 'joined', $2::timestamptz, 1, $3, 'Joined at T2'),
+              ($1, 'Backdated Evidence Executive', 'SVP AI', 'joined', '2025-06-25T10:00:00.000Z'::timestamptz, 1, $3, 'Linked to T2 raw item')`,
       [msftId, T2.toISOString(), rawId],
     );
 
@@ -167,7 +168,11 @@ describe("Point-in-Time Anti-Leakage Isolation (T1 < T2)", () => {
     expect(fins.metrics.some((m) => m.fiscalPeriod === "2025-Q4-LEAK")).toBe(false);
     expect(evs.some((e) => e.chunkId === t2ChunkId)).toBe(false);
     expect(people.some((p) => p.personName === "Future Executive T2")).toBe(false);
+    expect(people.some((p) => p.personName === "Backdated Evidence Executive")).toBe(false);
     expect(sigs.some((s) => s.signalKey === "leak-sig-t2")).toBe(false);
+    // At T2, both executives become visible consistently
+    const peopleAtT2 = await getPeopleChanges(pool, { ticker: "MSFT", asOfDate: T2 });
+    expect(peopleAtT2.some((p) => p.personName === "Backdated Evidence Executive")).toBe(true);
     expect(mem.episodic.some((e) => e.thesisSummary.includes("Future T2 thesis"))).toBe(false);
     expect(mem.semantic.some((s) => s.memoryKey === "future_rule_t2")).toBe(false);
 

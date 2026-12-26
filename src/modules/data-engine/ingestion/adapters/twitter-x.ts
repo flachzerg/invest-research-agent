@@ -19,6 +19,8 @@ export interface TwitterSnapshotItem {
   url: string;
   bodyText: string;
   companyTickersHint?: string[];
+  isOfficialExecutive?: boolean;
+  officialTickers?: string[];
   likes?: number;
   retweets?: number;
 }
@@ -66,6 +68,10 @@ export class TwitterXAdapter implements SourceAdapter {
           if (seenHashes.has(contentHash)) continue;
           seenHashes.add(contentHash);
 
+          const isOfficialExecutive = item.isOfficialExecutive === true;
+          const officialTickers = isOfficialExecutive
+            ? (item.officialTickers ?? hints).map((t) => t.toUpperCase())
+            : [];
           rawItems.push({
             sourceId: source.id,
             sourceType: "twitter_x",
@@ -82,6 +88,8 @@ export class TwitterXAdapter implements SourceAdapter {
             metadata: {
               likes: item.likes ?? 0,
               retweets: item.retweets ?? 0,
+              isOfficialExecutive,
+              officialTickers,
               via: "snapshot",
             },
           });
@@ -93,12 +101,22 @@ export class TwitterXAdapter implements SourceAdapter {
 
     // 2. Optional configured RSS/syndication mirror URLs
     const feeds = Array.isArray(source.config.feeds)
-      ? (source.config.feeds as Array<{ url: string; handle?: string; tickers?: string[] }>)
+      ? (source.config.feeds as Array<{
+          url: string;
+          handle?: string;
+          tickers?: string[];
+          isOfficialExecutive?: boolean;
+          officialTickers?: string[];
+        }>)
       : [];
     for (const feed of feeds) {
       if (!feed.url) continue;
       const hints = (feed.tickers ?? []).map((t) => t.toUpperCase());
       if (hints.length > 0 && !hints.some((t) => targetTickers.has(t))) continue;
+      const isOfficialExecutive = feed.isOfficialExecutive === true;
+      const officialTickers = isOfficialExecutive
+        ? (feed.officialTickers ?? hints).map((t) => t.toUpperCase())
+        : [];
       try {
         const res = await fetchWithRetry(
           feed.url,
@@ -125,7 +143,11 @@ export class TwitterXAdapter implements SourceAdapter {
             bodyText: entry.bodyText,
             locatorPrefix: `x:${entry.externalId.slice(-16)}`,
             companyTickersHint: hints,
-            metadata: { via: "rss_mirror" },
+            metadata: {
+              isOfficialExecutive,
+              officialTickers,
+              via: "rss_mirror",
+            },
           });
         }
       } catch (err) {

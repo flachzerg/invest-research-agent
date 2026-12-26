@@ -166,46 +166,70 @@ export async function runIngestion(
 
       for (const item of result.rawItems) {
         itemsFetched += 1;
-        const inserted = await pool.query<{ id: string }>(
-          `INSERT INTO raw_items (
-             source_id, external_id, content_hash, event_cluster_id,
-             title, author, published_at, url, body_text, metadata
-           )
-           VALUES ($1, $2, $3, $4, $5, $6, $7::timestamptz, $8, $9, $10::jsonb)
-           ON CONFLICT (content_hash) DO NOTHING
-           RETURNING id`,
-          [
-            item.sourceId,
-            item.externalId,
-            item.contentHash,
-            item.eventClusterId,
-            item.title,
-            item.author,
-            item.publishedAt,
-            item.url,
-            item.bodyText,
-            JSON.stringify(item.metadata ?? {}),
-          ],
-        );
-
         let rawItemId: number;
         let canonicalTitle = item.title;
         let canonicalBodyText = item.bodyText;
-        if (inserted.rows.length === 0) {
-          itemsDeduped += 1;
-          const existing = await pool.query<{ id: string; title: string; body_text: string }>(
-            "SELECT id, title, body_text FROM raw_items WHERE content_hash = $1",
-            [item.contentHash],
+
+        // Upgrade compatibility: for SEC EDGAR filings, check legacy rows keyed by (source_id, external_id)
+        // that may have been persisted with body-derived content_hash on earlier schema versions.
+        let legacyMatch: { id: string; title: string; body_text: string } | undefined;
+        if (item.sourceType === "sec_edgar" && item.externalId) {
+          const legacyRes = await pool.query<{ id: string; title: string; body_text: string }>(
+            `SELECT id, title, body_text
+             FROM raw_items
+             WHERE source_id = $1 AND external_id = $2
+             ORDER BY id ASC
+             LIMIT 1`,
+            [item.sourceId, item.externalId],
           );
-          if (!existing.rows[0]) continue;
-          rawItemId = Number(existing.rows[0].id);
-          canonicalTitle = existing.rows[0].title;
-          canonicalBodyText = existing.rows[0].body_text;
+          legacyMatch = legacyRes.rows[0];
+        }
+
+        if (legacyMatch) {
+          itemsDeduped += 1;
+          rawItemId = Number(legacyMatch.id);
+          canonicalTitle = legacyMatch.title;
+          canonicalBodyText = legacyMatch.body_text;
           rawItemIdByHash.set(item.contentHash, rawItemId);
         } else {
-          rawItemId = Number(inserted.rows[0]!.id);
-          rawItemIdByHash.set(item.contentHash, rawItemId);
-          itemsInserted += 1;
+          const inserted = await pool.query<{ id: string }>(
+            `INSERT INTO raw_items (
+               source_id, external_id, content_hash, event_cluster_id,
+               title, author, published_at, url, body_text, metadata
+             )
+             VALUES ($1, $2, $3, $4, $5, $6, $7::timestamptz, $8, $9, $10::jsonb)
+             ON CONFLICT (content_hash) DO NOTHING
+             RETURNING id`,
+            [
+              item.sourceId,
+              item.externalId,
+              item.contentHash,
+              item.eventClusterId,
+              item.title,
+              item.author,
+              item.publishedAt,
+              item.url,
+              item.bodyText,
+              JSON.stringify(item.metadata ?? {}),
+            ],
+          );
+
+          if (inserted.rows.length === 0) {
+            itemsDeduped += 1;
+            const existing = await pool.query<{ id: string; title: string; body_text: string }>(
+              "SELECT id, title, body_text FROM raw_items WHERE content_hash = $1",
+              [item.contentHash],
+            );
+            if (!existing.rows[0]) continue;
+            rawItemId = Number(existing.rows[0].id);
+            canonicalTitle = existing.rows[0].title;
+            canonicalBodyText = existing.rows[0].body_text;
+            rawItemIdByHash.set(item.contentHash, rawItemId);
+          } else {
+            rawItemId = Number(inserted.rows[0]!.id);
+            rawItemIdByHash.set(item.contentHash, rawItemId);
+            itemsInserted += 1;
+          }
         }
 
         // Always run company matching & idempotent chunk upsert against the persisted canonical body_text
@@ -268,7 +292,15 @@ export async function runIngestion(
              frame = COALESCE(EXCLUDED.frame, financial_metrics.frame),
              filing_type = EXCLUDED.filing_type,
              is_amended = EXCLUDED.is_amended,
-             source_url = COALESCE(EXCLUDED.source_url, financial_metrics.source_url)`,
+             source_url = COALESCE(EXCLUDED.source_url, financial_metrics.source_url)
+           WHERE NOT (
+             financial_metrics.accession_no IS NOT NULL
+             AND COALESCE(financial_metrics.xbrl_tag, '') NOT LIKE '%yahoo-finance%'
+             AND (
+               EXCLUDED.accession_no IS NULL
+               OR COALESCE(EXCLUDED.xbrl_tag, '') LIKE '%yahoo-finance%'
+             )
+           )`,
           [
             company.id,
             fm.metricName,
@@ -293,6 +325,7 @@ export async function runIngestion(
         financialMetricsUpserted += 1;
       }
 
+      const isPlaceholder502Name = (name: string) => /Form 8-K Item 5\.02 Disclosure/i.test(name);
       for (const pe of result.peopleEvents) {
         const company = companyByTicker.get(pe.companyTicker);
         if (!company) continue;
@@ -305,6 +338,30 @@ export async function runIngestion(
           );
           if (firstChunk.rows[0]) chunkId = Number(firstChunk.rows[0].id);
         }
+
+        // Prevent duplicate placeholder vs named executive rows for the exact same SEC 8-K Item 5.02 filing.
+        if (pe.changeType === "executive_disclosure_8k_502" && rawItemId !== null) {
+          const existing502 = await pool.query<{ id: string; person_name: string }>(
+            `SELECT id, person_name
+             FROM people_timeline
+             WHERE company_id = $1 AND change_type = $2 AND raw_item_id = $3`,
+            [company.id, pe.changeType, rawItemId],
+          );
+          if (existing502.rows.length > 0) {
+            const incomingIsPlaceholder = isPlaceholder502Name(pe.personName);
+            if (incomingIsPlaceholder) {
+              // Filing is already represented (by named executive or identical placeholder); skip duplicate.
+              continue;
+            }
+            const placeholderIds = existing502.rows
+              .filter((r) => isPlaceholder502Name(r.person_name))
+              .map((r) => Number(r.id));
+            if (placeholderIds.length > 0) {
+              await pool.query("DELETE FROM people_timeline WHERE id = ANY($1::bigint[])", [placeholderIds]);
+            }
+          }
+        }
+
         const peRes = await pool.query<{ id: string }>(
           `INSERT INTO people_timeline (
              company_id, person_name, role, change_type, event_date,
