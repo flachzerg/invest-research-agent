@@ -61,9 +61,11 @@ describe("Point-in-Time Anti-Leakage Isolation (T1 < T2)", () => {
     );
 
     // Insert T2 future people change
+    await pool.query("DELETE FROM people_timeline WHERE person_name = 'Future Executive T2'");
     await pool.query(
       `INSERT INTO people_timeline (company_id, person_name, role, change_type, disclosed_at, evidence_tier, summary)
-       VALUES ($1, 'Future Executive T2', 'EVP Cloud', 'joined', $2::timestamptz, 1, 'Joined at T2')`,
+       VALUES ($1, 'Future Executive T2', 'EVP Cloud', 'joined', $2::timestamptz, 1, 'Joined at T2')
+       ON CONFLICT DO NOTHING`,
       [msftId, T2.toISOString()],
     );
 

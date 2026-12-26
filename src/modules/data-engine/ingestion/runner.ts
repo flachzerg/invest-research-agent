@@ -1,9 +1,13 @@
 import type { Pool } from "pg";
 import { loadConfig } from "../../../config.js";
 import { loadActiveAliasMap } from "../../memory/semantic.js";
+import { ArxivAdapter } from "./adapters/arxiv.js";
 import { HackerNewsAdapter } from "./adapters/hacker-news.js";
+import { RedditAdapter } from "./adapters/reddit.js";
 import { RssAdapter } from "./adapters/rss.js";
 import { SecEdgarAdapter } from "./adapters/sec-edgar.js";
+import { TwitterXAdapter } from "./adapters/twitter-x.js";
+import { YouTubeAdapter } from "./adapters/youtube.js";
 import { chunkBodyText, matchCompaniesForItem } from "./chunker.js";
 import type { CompanyRecord, SourceAdapter, SourceRecord } from "./types.js";
 
@@ -36,7 +40,11 @@ export function getDefaultAdapters(): SourceAdapter[] {
     new SecEdgarAdapter(),
     new RssAdapter("rss"),
     new RssAdapter("podcast"),
+    new YouTubeAdapter(),
+    new TwitterXAdapter(),
     new HackerNewsAdapter(),
+    new RedditAdapter(),
+    new ArxivAdapter(),
   ];
 }
 

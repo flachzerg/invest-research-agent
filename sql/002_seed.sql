@@ -17,13 +17,18 @@ VALUES
   ('rss', 'OpenAI News', 'https://openai.com/news/rss.xml', 'openai_official', 2, '本人公开发言/官方博客', '{"company_tickers":["OPENAI"],"kind":"official_blog"}'::jsonb, true),
   ('rss', 'Microsoft Official Blog', 'https://blogs.microsoft.com/feed/', 'microsoft_official', 2, '本人公开发言/官方博客', '{"company_tickers":["MSFT"],"kind":"official_blog"}'::jsonb, true),
   ('rss', 'Google DeepMind Blog', 'https://deepmind.google/blog/rss.xml', 'google_official', 2, '本人公开发言/官方博客', '{"company_tickers":["GOOGL"],"kind":"official_blog"}'::jsonb, true),
+  ('rss', 'Meta Engineering Blog', 'https://engineering.fb.com/feed/', 'meta_official', 2, '本人公开发言/官方博客', '{"company_tickers":["META"],"kind":"official_blog"}'::jsonb, true),
+  ('rss', 'SemiAnalysis Newsletter', 'https://www.semianalysis.com/feed', 'semianalysis', 3, '行业研究/深度专栏', '{"company_tickers":["NVDA","TSM","MSFT","META","GOOGL","OPENAI"],"kind":"research_blog"}'::jsonb, true),
   ('podcast', 'Dwarkesh Podcast', 'https://www.dwarkesh.com/feed', 'dwarkesh_podcast', 2, '深度播客/本人访谈', '{"company_tickers":["NVDA","MSFT","META","GOOGL","TSM","OPENAI"],"kind":"podcast"}'::jsonb, true),
-  ('youtube', 'YouTube Official & Tech Channels', 'https://www.youtube.com/feeds/videos.xml', 'youtube_channels', 2, '视频访谈/频道字幕', '{"channels":[{"name":"NVIDIA","channelId":"UCHuiy8bXnmK5nisYHUd1J5g","tickers":["NVDA"]},{"name":"OpenAI","channelId":"UCXZCJLdBC09xxGZ6gcdrc6A","tickers":["OPENAI"]},{"name":"Dwarkesh Patel","channelId":"UCXl4i9dYBrFOabk0xGmbkRA","tickers":["NVDA","MSFT","META","GOOGL","TSM","OPENAI"]}]}'::jsonb, true),
+  ('youtube', 'YouTube Official & Tech Channels', 'https://www.youtube.com/feeds/videos.xml', 'youtube_channels', 2, '视频访谈/频道字幕', '{"channels":[{"name":"NVIDIA","channelId":"UCHuiy8bXnmK5nisYHUd1J5g","tickers":["NVDA"]},{"name":"OpenAI","channelId":"UCXZCJLdBC09xxGZ6gcdrc6A","tickers":["OPENAI"]},{"name":"Google DeepMind","channelId":"UCP7jMXSY2xbc3KCAE0MHQ-A","tickers":["GOOGL"]},{"name":"Microsoft Developer","channelId":"UCsMica-v34Irf9KVTh6xx-g","tickers":["MSFT"]},{"name":"Dwarkesh Patel","channelId":"UCXl4i9dYBrFOabk0xGmbkRA","tickers":["NVDA","MSFT","META","GOOGL","TSM","OPENAI"]},{"name":"Lex Fridman","channelId":"UCSHZKyawb77ixDdsGog4iWA","tickers":["NVDA","MSFT","META","GOOGL","TSM","OPENAI"]}]}'::jsonb, true),
   ('twitter_x', 'Twitter/X Public Snapshots', 'https://x.com', 'x_public', 3, '公开动态/高管与行业帖子', '{"mode":"snapshot_or_opencli"}'::jsonb, true),
   ('hacker_news', 'Hacker News Algolia', 'https://hn.algolia.com/api/v1/search_by_date', 'ycombinator_hn', 4, '社区情绪/开发者反馈', '{"hits_per_page":20}'::jsonb, true),
   ('reddit', 'Reddit Tech Communities', 'https://www.reddit.com', 'reddit_public', 4, '散户与技术社区线索', '{"subreddits":["LocalLLaMA","MachineLearning","nvidia"]}'::jsonb, true),
-  ('arxiv', 'arXiv Research Papers', 'https://export.arxiv.org/api/query', 'arxiv_org', 2, '论文与研究者单位变动', '{"max_results":15}'::jsonb, true)
-ON CONFLICT (source_type, name) DO NOTHING;
+  ('arxiv', 'arXiv Research Papers', 'https://export.arxiv.org/api/query', 'arxiv_org', 2, '论文与研究者单位变动', '{"max_results":8}'::jsonb, true)
+ON CONFLICT (source_type, name) DO UPDATE SET
+  url = EXCLUDED.url,
+  config = EXCLUDED.config,
+  enabled = EXCLUDED.enabled;
 
 INSERT INTO semantic_memory (scope, company_id, memory_key, memory_value, confidence, source_note, valid_from)
 SELECT

@@ -1,4 +1,5 @@
 import type { Pool } from "pg";
+import { loadSemanticMemory } from "../../memory/semantic.js";
 import { getCompanyByTicker, type SignalEvidenceRef, type SignalRow } from "../storage/queries.js";
 
 export interface SignalDetectionOptions {
@@ -6,15 +7,102 @@ export interface SignalDetectionOptions {
   asOfDate: Date;
   spikeRatioThreshold?: number;
   spikeMinCount7d?: number;
+  sentimentDeltaThreshold?: number;
+  toneDeltaThreshold?: number;
+}
+
+const POSITIVE_SENTIMENT_TERMS = new Set([
+  "beat", "beats", "breakthrough", "accelerate", "accelerating", "acceleration", "strong",
+  "record", "surge", "surged", "outperform", "upgrade", "bullish", "leading",
+  "milestone", "profit", "profitable", "expansion", "momentum", "innovation",
+  "adoption", "launch", "launched", "partnership", "win", "wins", "efficiency", "improved",
+]);
+
+const NEGATIVE_SENTIMENT_TERMS = new Set([
+  "miss", "missed", "delay", "delayed", "lawsuit", "antitrust", "probe", "investigation",
+  "ban", "export", "restriction", "restrictions", "decline", "declining", "drop", "dropped",
+  "weak", "weakness", "layoff", "layoffs", "cut", "cuts", "shortage", "bottleneck", "concern",
+  "concerns", "risk", "risks", "warning", "downgrade", "bearish", "slump", "bug", "vulnerability",
+  "outage", "fine", "penalty", "slowdown", "headwind", "headwinds", "loss", "losses", "friction",
+]);
+
+const NEGATION_WORDS = new Set(["not", "no", "never", "without", "hardly", "barely", "less"]);
+
+const CONFIDENT_TONE_TERMS = new Set([
+  "confident", "accelerate", "accelerating", "unprecedented", "robust", "strong", "expanding",
+  "expansion", "record", "milestone", "scale", "scaling", "leading", "breakthrough", "commit",
+  "committed", "invest", "investing", "opportunity", "outperform", "momentum",
+]);
+
+const CAUTIOUS_TONE_TERMS = new Set([
+  "cautious", "uncertain", "uncertainty", "headwind", "headwinds", "constraint", "constraints",
+  "bottleneck", "pressure", "moderation", "moderating", "slowdown", "challenging", "regulatory",
+  "compliance", "restriction", "restrictions", "risk", "risks", "volatile", "volatility",
+  "transition", "conservative", "macroeconomic", "cost", "litigation",
+]);
+
+function tokenizeWords(text: string): string[] {
+  return text
+    .toLowerCase()
+    .replace(/[^a-z0-9\s'-]+/g, " ")
+    .split(/\s+/)
+    .filter(Boolean);
+}
+
+/**
+ * Deterministic negation-aware lexicon polarity score in [-1, 1].
+ */
+export function computeLexiconSentimentScore(text: string): number {
+  const words = tokenizeWords(text);
+  let pos = 0;
+  let neg = 0;
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i]!;
+    const prevNegated = i > 0 && NEGATION_WORDS.has(words[i - 1]!);
+    if (POSITIVE_SENTIMENT_TERMS.has(w)) {
+      if (prevNegated) neg += 1;
+      else pos += 1;
+    } else if (NEGATIVE_SENTIMENT_TERMS.has(w)) {
+      if (prevNegated) pos += 0.5;
+      else neg += 1;
+    }
+  }
+  const total = pos + neg;
+  if (total === 0) return 0;
+  return Number(((pos - neg) / total).toFixed(4));
+}
+
+/**
+ * Deterministic official/executive tone score in [-1, 1] (+1 confident/expansionary, -1 cautious/constrained).
+ */
+export function computeManagementToneScore(text: string): number {
+  const words = tokenizeWords(text);
+  let confident = 0;
+  let cautious = 0;
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i]!;
+    const prevNegated = i > 0 && NEGATION_WORDS.has(words[i - 1]!);
+    if (CONFIDENT_TONE_TERMS.has(w)) {
+      if (prevNegated) cautious += 1;
+      else confident += 1;
+    } else if (CAUTIOUS_TONE_TERMS.has(w)) {
+      if (prevNegated) confident += 0.5;
+      else cautious += 1;
+    }
+  }
+  const total = confident + cautious;
+  if (total === 0) return 0;
+  return Number(((confident - cautious) / total).toFixed(4));
 }
 
 export function computeSignalConfidence(
   bestCredibilityTier: 1 | 2 | 3 | 4,
   distinctSourceTypesCount: number,
+  tier4MaxConfidence = 0.45,
 ): number {
   const baseByTier: Record<1 | 2 | 3 | 4, number> = { 1: 0.85, 2: 0.65, 3: 0.55, 4: 0.35 };
   const raw = Math.min(0.95, baseByTier[bestCredibilityTier] + Math.max(0, distinctSourceTypesCount - 1) * 0.1);
-  return Number((bestCredibilityTier === 4 ? Math.min(raw, 0.45) : raw).toFixed(3));
+  return Number((bestCredibilityTier === 4 ? Math.min(raw, tier4MaxConfidence) : raw).toFixed(3));
 }
 
 function filterRefsBeforeCutoff(refs: SignalEvidenceRef[], asOfDate: Date): SignalEvidenceRef[] {
@@ -124,6 +212,25 @@ export async function detectSignals(pool: Pool, options: SignalDetectionOptions)
   const asOfIso = options.asOfDate.toISOString();
   const ratioThreshold = options.spikeRatioThreshold ?? 2.0;
   const minCount7d = options.spikeMinCount7d ?? 3;
+  const sentimentDeltaThreshold = options.sentimentDeltaThreshold ?? 0.22;
+  const toneDeltaThreshold = options.toneDeltaThreshold ?? 0.2;
+
+  // Consult valid-time Semantic Memory filter rules so Memory System governs Signal Engine thresholds
+  const semanticRules = await loadSemanticMemory(pool, {
+    companyId: company.id,
+    asOfDate: options.asOfDate,
+  });
+  const rumorPolicy = semanticRules.find(
+    (r) => r.scope === "filter_rules" && r.memoryKey === "community_rumor_policy",
+  );
+  const tier4MaxConfidence =
+    rumorPolicy &&
+    typeof rumorPolicy.memoryValue === "object" &&
+    rumorPolicy.memoryValue !== null &&
+    typeof (rumorPolicy.memoryValue as Record<string, unknown>).tier4_max_confidence === "number"
+      ? Number((rumorPolicy.memoryValue as Record<string, unknown>).tier4_max_confidence)
+      : 0.45;
+
   const emitted: SignalRow[] = [];
 
   // 1. attention_spike (7d vs 30d weekly baseline)
@@ -159,15 +266,18 @@ export async function detectSignals(pool: Pool, options: SignalDetectionOptions)
       location_ref: string;
       published_at: string;
     }>(
-      `SELECT DISTINCT ON (r.id)
-         ec.id AS chunk_id, r.id AS raw_item_id, s.id AS source_id, s.name AS source_name,
-         s.source_type, s.publisher_group, s.credibility_tier, r.url, ec.location_ref,
-         r.published_at::text AS published_at
-       FROM evidence_chunks ec
-       JOIN raw_items r ON r.id = ec.raw_item_id
-       JOIN sources s ON s.id = r.source_id
-       WHERE ec.company_id = $1 AND r.published_at > ($2::timestamptz - INTERVAL '7 days') AND r.published_at <= $2::timestamptz
-       ORDER BY r.id, s.credibility_tier ASC, ec.id ASC
+      `SELECT * FROM (
+         SELECT DISTINCT ON (r.id)
+           ec.id AS chunk_id, r.id AS raw_item_id, s.id AS source_id, s.name AS source_name,
+           s.source_type, s.publisher_group, s.credibility_tier, r.url, ec.location_ref,
+           r.published_at::text AS published_at, r.published_at AS pub_ts
+         FROM evidence_chunks ec
+         JOIN raw_items r ON r.id = ec.raw_item_id
+         JOIN sources s ON s.id = r.source_id
+         WHERE ec.company_id = $1 AND r.published_at > ($2::timestamptz - INTERVAL '7 days') AND r.published_at <= $2::timestamptz
+         ORDER BY r.id, s.credibility_tier ASC, ec.id ASC
+       ) sub
+       ORDER BY credibility_tier ASC, pub_ts DESC
        LIMIT 10`,
       [company.id, asOfIso],
     );
@@ -188,7 +298,7 @@ export async function detectSignals(pool: Pool, options: SignalDetectionOptions)
           independentSourceCount: indep.size,
           sourceTypes,
           bestCredibilityTier: bestTier,
-          confidence: computeSignalConfidence(bestTier, sourceTypes.length),
+          confidence: computeSignalConfidence(bestTier, sourceTypes.length, tier4MaxConfidence),
           whatHappened: `${company.ticker} 过去 7 天独立事件数达 ${count7d} 条，较前 30 天周均基线（${baselineWeekly} 条/周）显著上升${ratio !== null ? `（${ratio}x）` : ""}。`,
           whyFollowUp: "关注度异常放大常对应产品发布、供应链变化、监管或治理催化，需跟进其对基本面预期的影响。",
           counterEvidence:
@@ -249,17 +359,20 @@ export async function detectSignals(pool: Pool, options: SignalDetectionOptions)
     location_ref: string;
     published_at: string;
   }>(
-    `SELECT DISTINCT ON (r.id)
-       ec.id AS chunk_id, r.id AS raw_item_id, s.id AS source_id, s.name AS source_name,
-       s.source_type, s.publisher_group, s.credibility_tier, r.url, ec.location_ref,
-       r.published_at::text AS published_at
-     FROM evidence_chunks ec
-     JOIN raw_items r ON r.id = ec.raw_item_id
-     JOIN sources s ON s.id = r.source_id
-     WHERE ec.company_id = $1 AND s.source_type <> 'sec_edgar'
-       AND r.published_at <= $2::timestamptz AND r.published_at > ($2::timestamptz - INTERVAL '30 days')
-       AND (ec.topic_tags ? 'talent_flow' OR ec.quote_text ~* '\\m(resign|resigned|depart|departure|joined|hired|layoff|reorg|appointed|chief|executive|researcher)\\M')
-     ORDER BY r.id, s.credibility_tier ASC, ec.id ASC
+    `SELECT * FROM (
+       SELECT DISTINCT ON (r.id)
+         ec.id AS chunk_id, r.id AS raw_item_id, s.id AS source_id, s.name AS source_name,
+         s.source_type, s.publisher_group, s.credibility_tier, r.url, ec.location_ref,
+         r.published_at::text AS published_at, r.published_at AS pub_ts
+       FROM evidence_chunks ec
+       JOIN raw_items r ON r.id = ec.raw_item_id
+       JOIN sources s ON s.id = r.source_id
+       WHERE ec.company_id = $1 AND s.source_type <> 'sec_edgar'
+         AND r.published_at <= $2::timestamptz AND r.published_at > ($2::timestamptz - INTERVAL '30 days')
+         AND (ec.topic_tags ? 'talent_flow' OR ec.quote_text ~* '\\m(resign|resigned|depart|departure|joined|hired|layoff|reorg|appointed|chief|executive|researcher)\\M')
+       ORDER BY r.id, s.credibility_tier ASC, ec.id ASC
+     ) sub
+     ORDER BY credibility_tier ASC, pub_ts DESC
      LIMIT 8`,
     [company.id, asOfIso],
   );
@@ -317,7 +430,7 @@ export async function detectSignals(pool: Pool, options: SignalDetectionOptions)
         independentSourceCount: indep.size,
         sourceTypes,
         bestCredibilityTier: bestTier,
-        confidence: computeSignalConfidence(bestTier, sourceTypes.length),
+        confidence: computeSignalConfidence(bestTier, sourceTypes.length, tier4MaxConfidence),
         whatHappened: `${company.ticker} 存在 ${officialPeople.rows.length} 条官方高管/董事变动披露${secondaryPeople.rows.length > 0 ? `并有 ${secondaryPeople.rows.length} 条外部关联证据印证` : ""}。`,
         whyFollowUp: "核心高管或技术负责人变动直接影响治理稳定性与研发路线执行。",
         counterEvidence: "需核查具体公告正文以区分常规治理轮换与异常离职。",
@@ -341,7 +454,7 @@ export async function detectSignals(pool: Pool, options: SignalDetectionOptions)
         independentSourceCount: indep.size,
         sourceTypes,
         bestCredibilityTier: bestTier,
-        confidence: computeSignalConfidence(bestTier, sourceTypes.length),
+        confidence: computeSignalConfidence(bestTier, sourceTypes.length, tier4MaxConfidence),
         whatHappened: `${company.ticker} 过去 30 天在公开访谈/博客/社区中出现 ${secondaryPeople.rows.length} 条涉及关键人才或组织动向的线索。`,
         whyFollowUp: "关键研究者流向与团队扩张往往早于财报或正式产品发布反映战略重心转移。",
         counterEvidence:
@@ -361,6 +474,200 @@ export async function detectSignals(pool: Pool, options: SignalDetectionOptions)
         metadata: { officialCount: 0, corroboratingCount: secondaryPeople.rows.length },
       }),
     );
+  }
+
+  // 3. sentiment_shift (14d recent vs prior 30d baseline polarity across all sources)
+  const sentimentRows = await pool.query<{
+    window_bucket: "recent" | "baseline";
+    chunk_id: string;
+    raw_item_id: string;
+    source_id: string;
+    source_name: string;
+    source_type: string;
+    publisher_group: string | null;
+    credibility_tier: number;
+    url: string;
+    location_ref: string;
+    published_at: string;
+    title: string;
+    quote_text: string;
+  }>(
+    `WITH dedup AS (
+       SELECT DISTINCT ON (r.id)
+         CASE
+           WHEN r.published_at > ($2::timestamptz - INTERVAL '14 days') THEN 'recent'
+           ELSE 'baseline'
+         END AS window_bucket,
+         ec.id AS chunk_id, r.id AS raw_item_id, s.id AS source_id, s.name AS source_name,
+         s.source_type, s.publisher_group, s.credibility_tier, r.url, ec.location_ref,
+         r.published_at::text AS published_at, r.published_at AS pub_ts, r.title, ec.quote_text
+       FROM evidence_chunks ec
+       JOIN raw_items r ON r.id = ec.raw_item_id
+       JOIN sources s ON s.id = r.source_id
+       WHERE ec.company_id = $1
+         AND r.published_at <= $2::timestamptz
+         AND r.published_at > ($2::timestamptz - INTERVAL '44 days')
+       ORDER BY r.id, s.credibility_tier ASC, ec.id ASC
+     ),
+     ranked AS (
+       SELECT *,
+         ROW_NUMBER() OVER (PARTITION BY window_bucket ORDER BY credibility_tier ASC, pub_ts DESC) AS rn
+       FROM dedup
+     )
+     SELECT window_bucket, chunk_id, raw_item_id, source_id, source_name, source_type,
+            publisher_group, credibility_tier, url, location_ref, published_at, title, quote_text
+     FROM ranked
+     WHERE rn <= 40
+     ORDER BY window_bucket, credibility_tier ASC, pub_ts DESC`,
+    [company.id, asOfIso],
+  );
+
+  const recentSent = sentimentRows.rows.filter((r) => r.window_bucket === "recent");
+  const baseSent = sentimentRows.rows.filter((r) => r.window_bucket === "baseline");
+  if (recentSent.length >= 3 && baseSent.length >= 2) {
+    const avg = (items: typeof recentSent) =>
+      items.reduce((sum, item) => sum + computeLexiconSentimentScore(`${item.title} ${item.quote_text}`), 0) /
+      items.length;
+    const recentScore = Number(avg(recentSent).toFixed(3));
+    const baselineScore = Number(avg(baseSent).toFixed(3));
+    const delta = Number((recentScore - baselineScore).toFixed(3));
+
+    if (Math.abs(delta) >= sentimentDeltaThreshold) {
+      const topRecent = recentSent.slice(0, 10);
+      const bestTier = Math.min(...topRecent.map((r) => r.credibility_tier)) as 1 | 2 | 3 | 4;
+      const sourceTypes = Array.from(new Set(topRecent.map((r) => r.source_type)));
+      const indep = new Set(topRecent.map((r) => `${r.source_type}:${r.publisher_group ?? r.source_id}`));
+      const direction = delta > 0 ? "正向转暖" : "负面转冷";
+
+      emitted.push(
+        await upsertSignal(pool, {
+          signalKey: `${company.ticker}:sentiment_shift:${asOfIso}:14d-vs-30d`,
+          companyId: company.id,
+          ticker: company.ticker,
+          signalType: "sentiment_shift",
+          asOfDate: options.asOfDate,
+          eventWindowStart: new Date(options.asOfDate.getTime() - 14 * 24 * 3600 * 1000),
+          eventWindowEnd: options.asOfDate,
+          independentSourceCount: indep.size,
+          sourceTypes,
+          bestCredibilityTier: bestTier,
+          confidence: computeSignalConfidence(bestTier, sourceTypes.length, tier4MaxConfidence),
+          whatHappened: `${company.ticker} 过去 14 天多源舆情情绪均值（${recentScore >= 0 ? "+" : ""}${recentScore}）较前 30 天基线（${baselineScore >= 0 ? "+" : ""}${baselineScore}）出现${direction}（变化 ${delta >= 0 ? "+" : ""}${delta}，样本 ${recentSent.length} 对 ${baseSent.length} 条）。`,
+          whyFollowUp: "跨源情绪方向拐点常领先于一致预期修正，需核实驱动情绪变化的实质基本面事件。",
+          counterEvidence:
+            bestTier === 4
+              ? `当前样本主要来自 Tier 4 社区讨论（置信度上限 ${tier4MaxConfidence}），易受短期情绪放大影响，需官方证据印证。`
+              : "词典极性统计可能受单一争议事件或标题措辞影响，需结合全文上下文复核。",
+          evidenceRefs: topRecent.map((r) => ({
+            chunkId: Number(r.chunk_id),
+            rawItemId: Number(r.raw_item_id),
+            sourceName: r.source_name,
+            sourceType: r.source_type,
+            credibilityTier: r.credibility_tier as 1 | 2 | 3 | 4,
+            url: r.url,
+            locationRef: r.location_ref,
+            publishedAt: new Date(r.published_at).toISOString(),
+          })),
+          metadata: { recentScore, baselineScore, delta, recentCount: recentSent.length, baselineCount: baseSent.length },
+        }),
+      );
+    }
+  }
+
+  // 4. management_tone_shift (Tier 1 & Tier 2 primary official/executive sources: 30d vs prior 90d baseline)
+  const toneRows = await pool.query<{
+    window_bucket: "recent" | "baseline";
+    chunk_id: string;
+    raw_item_id: string;
+    source_id: string;
+    source_name: string;
+    source_type: string;
+    publisher_group: string | null;
+    credibility_tier: number;
+    url: string;
+    location_ref: string;
+    published_at: string;
+    title: string;
+    quote_text: string;
+  }>(
+    `WITH dedup AS (
+       SELECT DISTINCT ON (r.id)
+         CASE
+           WHEN r.published_at > ($2::timestamptz - INTERVAL '30 days') THEN 'recent'
+           ELSE 'baseline'
+         END AS window_bucket,
+         ec.id AS chunk_id, r.id AS raw_item_id, s.id AS source_id, s.name AS source_name,
+         s.source_type, s.publisher_group, s.credibility_tier, r.url, ec.location_ref,
+         r.published_at::text AS published_at, r.published_at AS pub_ts, r.title, ec.quote_text
+       FROM evidence_chunks ec
+       JOIN raw_items r ON r.id = ec.raw_item_id
+       JOIN sources s ON s.id = r.source_id
+       WHERE ec.company_id = $1
+         AND s.credibility_tier <= 2
+         AND r.published_at <= $2::timestamptz
+         AND r.published_at > ($2::timestamptz - INTERVAL '120 days')
+       ORDER BY r.id, s.credibility_tier ASC, ec.id ASC
+     ),
+     ranked AS (
+       SELECT *,
+         ROW_NUMBER() OVER (PARTITION BY window_bucket ORDER BY credibility_tier ASC, pub_ts DESC) AS rn
+       FROM dedup
+     )
+     SELECT window_bucket, chunk_id, raw_item_id, source_id, source_name, source_type,
+            publisher_group, credibility_tier, url, location_ref, published_at, title, quote_text
+     FROM ranked
+     WHERE rn <= 30
+     ORDER BY window_bucket, credibility_tier ASC, pub_ts DESC`,
+    [company.id, asOfIso],
+  );
+
+  const recentTone = toneRows.rows.filter((r) => r.window_bucket === "recent");
+  const baseTone = toneRows.rows.filter((r) => r.window_bucket === "baseline");
+  if (recentTone.length >= 2 && baseTone.length >= 2) {
+    const avgTone = (items: typeof recentTone) =>
+      items.reduce((sum, item) => sum + computeManagementToneScore(`${item.title} ${item.quote_text}`), 0) /
+      items.length;
+    const recentScore = Number(avgTone(recentTone).toFixed(3));
+    const baselineScore = Number(avgTone(baseTone).toFixed(3));
+    const delta = Number((recentScore - baselineScore).toFixed(3));
+
+    if (Math.abs(delta) >= toneDeltaThreshold) {
+      const topRecent = recentTone.slice(0, 8);
+      const bestTier = Math.min(...topRecent.map((r) => r.credibility_tier)) as 1 | 2 | 3 | 4;
+      const sourceTypes = Array.from(new Set(topRecent.map((r) => r.source_type)));
+      const indep = new Set(topRecent.map((r) => `${r.source_type}:${r.publisher_group ?? r.source_id}`));
+      const toneLabel = delta > 0 ? "更趋积极扩张" : "更趋审慎约束";
+
+      emitted.push(
+        await upsertSignal(pool, {
+          signalKey: `${company.ticker}:management_tone_shift:${asOfIso}:30d-vs-90d`,
+          companyId: company.id,
+          ticker: company.ticker,
+          signalType: "management_tone_shift",
+          asOfDate: options.asOfDate,
+          eventWindowStart: new Date(options.asOfDate.getTime() - 30 * 24 * 3600 * 1000),
+          eventWindowEnd: options.asOfDate,
+          independentSourceCount: indep.size,
+          sourceTypes,
+          bestCredibilityTier: bestTier,
+          confidence: computeSignalConfidence(bestTier, sourceTypes.length, tier4MaxConfidence),
+          whatHappened: `${company.ticker} 过去 30 天 Tier 1–2 一手官方与高管口径（${recentScore >= 0 ? "+" : ""}${recentScore}）较前 90 天基线（${baselineScore >= 0 ? "+" : ""}${baselineScore}）${toneLabel}（变化 ${delta >= 0 ? "+" : ""}${delta}）。`,
+          whyFollowUp: "管理层与一手官方口径的边际变化常反映供给瓶颈、资本开支节奏或需求景气度的内部判断。",
+          counterEvidence: "需结合同期产品发布节奏或财报季节性因素，区分常规风险披露措辞与真实指引调整。",
+          evidenceRefs: topRecent.map((r) => ({
+            chunkId: Number(r.chunk_id),
+            rawItemId: Number(r.raw_item_id),
+            sourceName: r.source_name,
+            sourceType: r.source_type,
+            credibilityTier: r.credibility_tier as 1 | 2 | 3 | 4,
+            url: r.url,
+            locationRef: r.location_ref,
+            publishedAt: new Date(r.published_at).toISOString(),
+          })),
+          metadata: { recentScore, baselineScore, delta, recentCount: recentTone.length, baselineCount: baseTone.length },
+        }),
+      );
+    }
   }
 
   return emitted;

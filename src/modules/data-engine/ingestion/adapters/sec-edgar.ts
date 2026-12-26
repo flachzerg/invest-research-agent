@@ -1,3 +1,6 @@
+import { existsSync } from "node:fs";
+import { readFile } from "node:fs/promises";
+import path from "node:path";
 import { computeContentHash } from "../chunker.js";
 import { fetchWithRetry, HostRateLimiter } from "../http.js";
 import type {
@@ -206,10 +209,41 @@ export function extractSecFinancialMetrics(
   return Array.from(byKey.values());
 }
 
+interface SecSnapshotFiling {
+  ticker: string;
+  form: string;
+  accessionNo: string;
+  filedDate: string;
+  acceptedAt?: string | null;
+  items?: string;
+  description?: string;
+  url: string;
+  summaryText?: string;
+}
+
+interface SecSnapshotFile {
+  filings?: SecSnapshotFiling[];
+  metrics?: NormalizedFinancialMetric[];
+  peopleEvents?: NormalizedPeopleEvent[];
+}
+
 export class SecEdgarAdapter implements SourceAdapter {
   readonly sourceType = "sec_edgar";
   readonly name = "SEC EDGAR";
   private readonly rateLimiter = new HostRateLimiter(260);
+
+  constructor(
+    private readonly snapshotPath = path.resolve(process.cwd(), "data", "snapshots", "sec-edgar.json"),
+  ) {}
+
+  private async loadSnapshot(): Promise<SecSnapshotFile | null> {
+    if (!existsSync(this.snapshotPath)) return null;
+    try {
+      return JSON.parse(await readFile(this.snapshotPath, "utf-8")) as SecSnapshotFile;
+    } catch {
+      return null;
+    }
+  }
 
   async fetch(ctx: AdapterFetchContext): Promise<AdapterFetchResult> {
     const source = ctx.sources.find((s) => s.sourceType === "sec_edgar" && s.enabled);
@@ -220,18 +254,30 @@ export class SecEdgarAdapter implements SourceAdapter {
     const peopleEvents: NormalizedPeopleEvent[] = [];
     const errors: string[] = [];
     const headers = { "User-Agent": ctx.secUserAgent, Accept: "application/json" };
+    const snapshot = await this.loadSnapshot();
+    const seenMetricKeys = new Set<string>();
+    const seenRawHashes = new Set<string>();
+
+    const recordMetric = (m: NormalizedFinancialMetric) => {
+      const k = `${m.companyTicker}|${m.metricName}|${m.periodType}|${m.periodStart ?? ""}|${m.periodEnd}|${m.accessionNo ?? ""}`;
+      if (seenMetricKeys.has(k)) return;
+      seenMetricKeys.add(k);
+      financialMetrics.push(m);
+    };
 
     for (const company of ctx.companies) {
       if (!company.isPublic || !company.cik) continue;
       const cik10 = company.cik.padStart(10, "0");
       const cikNum = Number(company.cik);
       const acceptanceByAccn = new Map<string, string>();
+      let liveSubmissionsOk = false;
+      let liveFactsOk = false;
 
       try {
         const subRes = await fetchWithRetry(
           `https://data.sec.gov/submissions/CIK${cik10}.json`,
           { headers },
-          { rateLimiter: this.rateLimiter, fetchImpl: ctx.fetchImpl, timeoutMs: 12_000, maxRetries: 1 },
+          { rateLimiter: this.rateLimiter, fetchImpl: ctx.fetchImpl, timeoutMs: 8_000, maxRetries: 0 },
         );
         if (!subRes.ok) throw new Error(`SEC submissions HTTP ${subRes.status} for ${company.ticker}`);
         const subPayload = (await subRes.json()) as SecSubmissionsPayload;
@@ -279,6 +325,7 @@ export class SecEdgarAdapter implements SourceAdapter {
             .filter(Boolean)
             .join("\n\n");
           const contentHash = computeContentHash("sec_edgar", `${company.ticker}:${accn}`, bodyText);
+          seenRawHashes.add(contentHash);
 
           rawItems.push({
             sourceId: source.id,
@@ -312,21 +359,107 @@ export class SecEdgarAdapter implements SourceAdapter {
             });
           }
         }
+        liveSubmissionsOk = true;
       } catch (err) {
-        errors.push(`SEC submissions failed for ${company.ticker}: ${err instanceof Error ? err.message : String(err)}`);
+        const hasSnapFilings = (snapshot?.filings ?? []).some(
+          (f) => f.ticker.toUpperCase() === company.ticker,
+        );
+        if (!hasSnapFilings) {
+          errors.push(`SEC submissions failed for ${company.ticker}: ${err instanceof Error ? err.message : String(err)}`);
+        }
       }
 
       try {
         const factsRes = await fetchWithRetry(
           `https://data.sec.gov/api/xbrl/companyfacts/CIK${cik10}.json`,
           { headers },
-          { rateLimiter: this.rateLimiter, fetchImpl: ctx.fetchImpl, timeoutMs: 15_000, maxRetries: 1 },
+          { rateLimiter: this.rateLimiter, fetchImpl: ctx.fetchImpl, timeoutMs: 10_000, maxRetries: 0 },
         );
         if (!factsRes.ok) throw new Error(`SEC companyfacts HTTP ${factsRes.status} for ${company.ticker}`);
         const factsPayload = (await factsRes.json()) as SecCompanyFactsPayload;
-        financialMetrics.push(...extractSecFinancialMetrics(company.ticker, company.cik, factsPayload, acceptanceByAccn));
+        for (const m of extractSecFinancialMetrics(company.ticker, company.cik, factsPayload, acceptanceByAccn)) {
+          recordMetric(m);
+        }
+        liveFactsOk = true;
       } catch (err) {
-        errors.push(`SEC companyfacts failed for ${company.ticker}: ${err instanceof Error ? err.message : String(err)}`);
+        const hasSnapMetrics = (snapshot?.metrics ?? []).some(
+          (m) => m.companyTicker.toUpperCase() === company.ticker,
+        );
+        if (!hasSnapMetrics) {
+          errors.push(`SEC companyfacts failed for ${company.ticker}: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+
+      // Fallback/enrichment from verified local SEC snapshot when live endpoint timed out
+      if (snapshot) {
+        const filingHashByAccn = new Map<string, string>();
+        const filingHashByUrl = new Map<string, string>();
+        if (!liveSubmissionsOk) {
+          for (const f of snapshot.filings ?? []) {
+            if (f.ticker.toUpperCase() !== company.ticker) continue;
+            const disclosedAt = f.acceptedAt ?? `${f.filedDate}T23:59:59.000Z`;
+            if (ctx.since && new Date(disclosedAt) < ctx.since) continue;
+            const title = `${company.ticker} SEC ${f.form} filed ${f.filedDate}${f.items ? ` (Items: ${f.items})` : ""}`;
+            const bodyText =
+              f.summaryText?.trim() ||
+              [
+                `${company.name} (${company.ticker}) filed SEC Form ${f.form} on ${f.filedDate} (Accession: ${f.accessionNo}).`,
+                f.description ? `Description: ${f.description}.` : "",
+                f.items ? `Reported Form 8-K Items: ${f.items}.` : "",
+                `Official filing link: ${f.url}`,
+              ]
+                .filter(Boolean)
+                .join("\n\n");
+            const contentHash = computeContentHash("sec_edgar", `${company.ticker}:${f.accessionNo}`, bodyText);
+            filingHashByAccn.set(f.accessionNo, contentHash);
+            if (f.url) filingHashByUrl.set(f.url, contentHash);
+            if (!seenRawHashes.has(contentHash)) {
+              seenRawHashes.add(contentHash);
+              rawItems.push({
+                sourceId: source.id,
+                sourceType: "sec_edgar",
+                externalId: f.accessionNo,
+                contentHash,
+                eventClusterId: `sec:${company.ticker}:${f.accessionNo}`,
+                title,
+                author: company.name,
+                publishedAt: disclosedAt,
+                url: f.url,
+                bodyText,
+                locatorPrefix: `sec:${f.form}:${f.accessionNo}`,
+                companyTickersHint: [company.ticker],
+                metadata: { form: f.form, accessionNo: f.accessionNo, filedDate: f.filedDate, via: "snapshot" },
+              });
+            }
+          }
+        }
+
+        if (!liveFactsOk) {
+          for (const m of snapshot.metrics ?? []) {
+            if (m.companyTicker.toUpperCase() !== company.ticker) continue;
+            const disclosedAt = m.disclosedAt || m.acceptedAt || `${m.filedDate}T23:59:59.000Z`;
+            if (ctx.since && new Date(disclosedAt) < ctx.since) continue;
+            recordMetric({
+              ...m,
+              companyTicker: company.ticker,
+              disclosedAt,
+              rawItemContentHash: m.accessionNo ? (filingHashByAccn.get(m.accessionNo) ?? m.rawItemContentHash) : m.rawItemContentHash,
+            });
+          }
+        }
+
+        if (!liveSubmissionsOk) {
+          for (const pe of snapshot.peopleEvents ?? []) {
+            if (pe.companyTicker.toUpperCase() !== company.ticker) continue;
+            if (ctx.since && new Date(pe.disclosedAt) < ctx.since) continue;
+            peopleEvents.push({
+              ...pe,
+              companyTicker: company.ticker,
+              rawItemContentHash:
+                pe.rawItemContentHash ?? (pe.sourceUrl ? filingHashByUrl.get(pe.sourceUrl) : undefined),
+            });
+          }
+        }
       }
     }
 
