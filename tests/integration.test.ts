@@ -334,17 +334,159 @@ describe("PostgreSQL + Pi Headless Runtime Integration", () => {
     const reVerified = await verifyAndFinalizeReport(pool, { reportId: sessionRes.reportId! });
     expect(reVerified.quotePassRate).toBe(1);
 
-    // Empty report MUST fail verification (never 0/0 = 100% passed)
-    const emptyRpt = await pool.query<{ id: string }>(
-      `INSERT INTO reports (company_id, as_of_date, model_id, prompt_version, markdown_content, verification_status)
-       VALUES ((SELECT id FROM companies WHERE ticker = 'NVDA'), $1::timestamptz, 'test/empty', 'v2.0', '', 'pending')
-       RETURNING id`,
-      [cutoff.toISOString()],
+    // Empty AND abstain-only reports MUST fail verification (never 0/0 = 100% passed)
+    for (const [label, body] of [
+      ["empty", ""],
+      ["abstain-only", "## 1. 摘要\n- 数据不足/未知。"],
+    ] as const) {
+      const rpt = await pool.query<{ id: string }>(
+        `INSERT INTO reports (company_id, as_of_date, model_id, prompt_version, markdown_content, verification_status)
+         VALUES ((SELECT id FROM companies WHERE ticker = 'NVDA'), $1::timestamptz, $2, 'v2.0', $3, 'pending')
+         RETURNING id`,
+        [cutoff.toISOString(), `test/${label}`, body],
+      );
+      const v = await verifyAndFinalizeReport(pool, { reportId: Number(rpt.rows[0]!.id) });
+      expect(v.verificationStatus).toBe("failed");
+      expect(v.citationCoverage).toBe(0);
+      expect(v.blockedSamples.some((b) => b.category === "empty_report")).toBe(true);
+    }
+
+    // Multi-turn session whose final assistant turn is blank MUST fail (never falling back to earlier assistant text)
+    const { modelRuntime: blankRt } = await createConfiguredModelRuntime(
+      { ...cfg, llmProvider: "mock-blank-provider", llmModel: "mock-blank" },
+      { requireApiKey: false },
     );
-    const emptyVerified = await verifyAndFinalizeReport(pool, { reportId: Number(emptyRpt.rows[0]!.id) });
-    expect(emptyVerified.verificationStatus).toBe("failed");
-    expect(emptyVerified.citationCoverage).toBe(0);
-    expect(emptyVerified.blockedSamples.some((b) => b.category === "empty_report")).toBe(true);
-    await pool.query("DELETE FROM reports WHERE id = $1", [Number(emptyRpt.rows[0]!.id)]);
+    let blankTurn = 0;
+    blankRt.registerProvider("mock-blank-provider", {
+      name: "Mock Blank Final Turn",
+      apiKey: "mock-key",
+      api: "openai-completions",
+      baseUrl: "http://localhost/mock",
+      models: [
+        {
+          id: "mock-blank",
+          name: "mock-blank",
+          api: "openai-completions",
+          reasoning: false,
+          input: ["text"],
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+          contextWindow: 32000,
+          maxTokens: 4096,
+        },
+      ],
+      streamSimple(model: Model<Api>) {
+        const stream = createAssistantMessageEventStream();
+        blankTurn += 1;
+        const turn = blankTurn;
+        queueMicrotask(() => {
+          if (turn === 1) {
+            stream.push({
+              type: "done",
+              reason: "toolUse",
+              message: {
+                role: "assistant",
+                content: [
+                  { type: "text", text: "Earlier intermediate reasoning draft that must NOT become final report." },
+                  { type: "toolCall", id: "tc_blank_1", name: "get_signals", arguments: { company: "NVDA" } },
+                ],
+                api: model.api,
+                provider: model.provider,
+                model: model.id,
+                usage: { input: 5, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 10, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+                stopReason: "toolUse",
+                timestamp: Date.now(),
+              },
+            });
+          } else {
+            stream.push({
+              type: "done",
+              reason: "stop",
+              message: {
+                role: "assistant",
+                content: [{ type: "text", text: "   " }],
+                api: model.api,
+                provider: model.provider,
+                model: model.id,
+                usage: { input: 5, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 5, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+                stopReason: "stop",
+                timestamp: Date.now(),
+              },
+            });
+          }
+          stream.end();
+        });
+        return stream;
+      },
+    });
+    const blankModel = blankRt.getModel("mock-blank-provider", "mock-blank")!;
+    await expect(
+      runResearchSession({
+        pool,
+        config: cfg,
+        ticker: "NVDA",
+        asOfDate: cutoff,
+        mode: "report",
+        modelRuntimeOverride: { modelRuntime: blankRt, model: blankModel },
+      }),
+    ).rejects.toThrow(/empty final response/i);
+    blankRt.dispose();
+
+    // Provider error stopReason MUST reject cleanly without persisting a report
+    const { modelRuntime: errRt } = await createConfiguredModelRuntime(
+      { ...cfg, llmProvider: "mock-err-provider", llmModel: "mock-err" },
+      { requireApiKey: false },
+    );
+    errRt.registerProvider("mock-err-provider", {
+      name: "Mock Error Provider",
+      apiKey: "mock-key",
+      api: "openai-completions",
+      baseUrl: "http://localhost/mock",
+      models: [
+        {
+          id: "mock-err",
+          name: "mock-err",
+          api: "openai-completions",
+          reasoning: false,
+          input: ["text"],
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+          contextWindow: 32000,
+          maxTokens: 4096,
+        },
+      ],
+      streamSimple(model: Model<Api>) {
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          stream.push({
+            type: "error",
+            reason: "error",
+            error: {
+              role: "assistant",
+              content: [],
+              api: model.api,
+              provider: model.provider,
+              model: model.id,
+              usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+              stopReason: "error",
+              errorMessage: "Simulated 400 provider error",
+              timestamp: Date.now(),
+            },
+          });
+          stream.end();
+        });
+        return stream;
+      },
+    });
+    const errModel = errRt.getModel("mock-err-provider", "mock-err")!;
+    await expect(
+      runResearchSession({
+        pool,
+        config: cfg,
+        ticker: "NVDA",
+        asOfDate: cutoff,
+        mode: "report",
+        modelRuntimeOverride: { modelRuntime: errRt, model: errModel },
+      }),
+    ).rejects.toThrow(/Simulated 400 provider error/i);
+    errRt.dispose();
   });
 });

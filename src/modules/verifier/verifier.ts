@@ -55,7 +55,24 @@ interface ResolvedFinMeta {
   disclosedAt: string;
   value: number;
   unit: string;
+  xbrlTag: string | null;
   sourceUrl: string | null;
+}
+
+function describeFinancialProvenance(xbrlTag: string | null): { tier: 1 | 3; label: string } {
+  const tag = (xbrlTag ?? "").toLowerCase();
+  const isYahoo = tag.includes("yahoo-finance");
+  const isDerived = tag.startsWith("derived");
+  if (isYahoo) {
+    return {
+      tier: 3,
+      label: isDerived ? "Yahoo Finance Fallback (Derived)" : "Yahoo Finance Fallback",
+    };
+  }
+  return {
+    tier: 1,
+    label: isDerived ? "SEC EDGAR XBRL (Derived)" : "SEC EDGAR XBRL",
+  };
 }
 
 function numbersMatchWithinTolerance(reported: number, reference: number, isPercent: boolean): boolean {
@@ -180,6 +197,7 @@ export async function verifyAndFinalizeReport(
       disclosedAt: fm.disclosedAt,
       value: fm.value,
       unit: fm.unit,
+      xbrlTag: fm.xbrlTag,
       sourceUrl: fm.sourceUrl,
     });
   }
@@ -192,10 +210,11 @@ export async function verifyAndFinalizeReport(
       disclosed_at: string;
       value: string;
       unit: string;
+      xbrl_tag: string | null;
       source_url: string | null;
     }>(
       `SELECT id, metric_name, fiscal_period, period_type, disclosed_at::text AS disclosed_at,
-              value::text AS value, unit, source_url
+              value::text AS value, unit, xbrl_tag, source_url
        FROM financial_metrics
        WHERE id = ANY($1::bigint[]) AND company_id = $2 AND disclosed_at <= $3::timestamptz`,
       [Array.from(allFinIds), companyId, asOfDate.toISOString()],
@@ -211,6 +230,7 @@ export async function verifyAndFinalizeReport(
           disclosedAt: new Date(r.disclosed_at).toISOString(),
           value: Number(r.value),
           unit: r.unit,
+          xbrlTag: r.xbrl_tag,
           sourceUrl: r.source_url,
         });
       }
@@ -384,13 +404,14 @@ export async function verifyAndFinalizeReport(
     }
   }
 
-  const isEmptyReport = parsed.bodyMarkdown.trim().length === 0 || parsed.claims.length === 0;
+  // Require at least 1 verifiable non-abstain claim so empty or abstain-only stubs cannot game 100% passed.
+  const isEmptyReport = parsed.bodyMarkdown.trim().length === 0 || totalClaims === 0;
   if (isEmptyReport) {
     blockedSamples.push({
       category: "empty_report",
       lineNumber: 1,
-      excerpt: "(empty body)",
-      reason: "报告正文为空或缺少任何可核查陈述，无法通过校验",
+      excerpt: parsed.bodyMarkdown.trim().slice(0, 80) || "(empty body)",
+      reason: "报告正文为空或缺少任何非拒答的可核查陈述，无法通过校验",
     });
   }
 
@@ -447,10 +468,12 @@ export async function verifyAndFinalizeReport(
     for (const finId of Array.from(allFinIds).sort((a, b) => a - b)) {
       const fm = validFins.get(finId);
       if (!fm) continue;
+      const prov = describeFinancialProvenance(fm.xbrlTag);
+      const tagNote = fm.xbrlTag ? `, \`${fm.xbrlTag}\`` : "";
       const link = fm.sourceUrl
-        ? `[SEC EDGAR (${fm.metricName} ${fm.fiscalPeriod}), ${fm.disclosedAt.slice(0, 10)}, ${fm.periodType}](${fm.sourceUrl})`
-        : `SEC EDGAR (${fm.metricName} ${fm.fiscalPeriod}, ${fm.disclosedAt.slice(0, 10)}, ${fm.periodType})`;
-      appendixLines.push(`- \`[fin:${fm.metricId}]\` (Tier 1) ${link} — \`${fm.value} ${fm.unit}\``);
+        ? `[${prov.label} (${fm.metricName} ${fm.fiscalPeriod}), ${fm.disclosedAt.slice(0, 10)}, ${fm.periodType}](${fm.sourceUrl})`
+        : `${prov.label} (${fm.metricName} ${fm.fiscalPeriod}, ${fm.disclosedAt.slice(0, 10)}, ${fm.periodType})`;
+      appendixLines.push(`- \`[fin:${fm.metricId}]\` (Tier ${prov.tier}) ${link} — \`${fm.value} ${fm.unit}\`${tagNote}`);
     }
   }
 

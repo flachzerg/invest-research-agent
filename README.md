@@ -55,10 +55,12 @@ cp .env.example .env
 # Edit .env to set DASHSCOPE_API_KEY (or LLM_API_KEY / LLM_BASE_URL / LLM_MODEL)
 pnpm install
 
-# 3. Migrate schema (14 tables) & optionally restore reproducible sample DB snapshot
+# 3. Migrate schema (14 tables) & restore reproducible sample DB snapshot
 pnpm cli db:migrate
-# Load the real multi-source sample database (6 companies, 416 raw items, 17,591 chunks, 305 metrics):
+# Restore into an empty database (refuses to overwrite existing business rows unless -- --force is passed):
 pnpm db:restore-seed
+# To explicitly overwrite an existing local database with the sample snapshot:
+# pnpm db:restore-seed -- --force
 ```
 
 ## 3. Core CLI & Web Commands
@@ -91,7 +93,7 @@ pnpm typecheck && pnpm test
 1. Implement `SourceAdapter` in `src/modules/data-engine/ingestion/adapters/<name>.ts` returning `NormalizedRawItem[]` (plus optional `NormalizedFinancialMetric[]` and `NormalizedPeopleEvent[]`).
 2. Register the adapter inside `getDefaultAdapters()` in [src/modules/data-engine/ingestion/runner.ts](src/modules/data-engine/ingestion/runner.ts).
 3. Add the source entry (with `credibility_tier` 1–4 and `role_label`) into the `sources` table via an idempotent SQL migration in `sql/`.
-4. Run `pnpm cli ingest --sources <source_type> --mode incremental` — deduplication, entity matching, offset-exact chunking, and signal detection work automatically.
+4. Run `pnpm cli ingest --sources <source_type> --mode incremental` for deduplication, entity matching, and offset-exact chunking, then run `pnpm cli signals --as-of <YYYY-MM-DD>` to compute updated signals.
 
 ## 5. Deliverables Index
 
