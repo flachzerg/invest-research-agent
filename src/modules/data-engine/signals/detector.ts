@@ -698,13 +698,13 @@ export async function detectSignals(pool: Pool, options: SignalDetectionOptions)
             const rid = Number(r.raw_item_id);
             const chosen = bestChunks.get(rid);
             return {
-              chunkId: chosen?.chunkId ?? Number(r.chunk_id),
+              chunkId: chosen?.chunkId,
               rawItemId: rid,
               sourceName: r.source_name,
               sourceType: r.source_type,
               credibilityTier: r.credibility_tier as 1 | 2 | 3 | 4,
               url: r.url,
-              locationRef: chosen?.locationRef ?? r.location_ref,
+              locationRef: chosen?.locationRef ?? "title",
               publishedAt: new Date(r.published_at).toISOString(),
             };
           }),
@@ -840,13 +840,13 @@ export async function detectSignals(pool: Pool, options: SignalDetectionOptions)
             const rid = Number(r.raw_item_id);
             const chosen = bestChunks.get(rid);
             return {
-              chunkId: chosen?.chunkId ?? Number(r.chunk_id),
+              chunkId: chosen?.chunkId,
               rawItemId: rid,
               sourceName: r.source_name,
               sourceType: r.source_type,
               credibilityTier: r.credibility_tier as 1 | 2 | 3 | 4,
               url: r.url,
-              locationRef: chosen?.locationRef ?? r.location_ref,
+              locationRef: chosen?.locationRef ?? "title",
               publishedAt: new Date(r.published_at).toISOString(),
             };
           }),

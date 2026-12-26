@@ -854,9 +854,11 @@ describe("Multi-Source Adapters & 4-Type Signal Engine", () => {
     );
     const msftBlogId = Number(msftBlog.rows[0]!.id);
     const longTitle = `Microsoft Quarterly Architecture Briefing ${"A".repeat(2958)}`; // 3000 chars
-    const p1Text = "Microsoft notes cautious headwinds."; // starts at 0, inside scored body window
-    const padToBoundary = " ".repeat(1) + "B".repeat(4920); // pushes straddling chunk start to ~4960 (< 4999)
-    const straddlePrefix = "Neutral transition wording inside window before cutoff. ";
+    // 1 confident ("strong") + 2 cautious ("cautious", "headwinds") => score -0.3333 so a -1.0 unscored straddle tail WOULD beat it under buggy code!
+    const p1Text = "Microsoft notes strong demand yet cautious headwinds.";
+    const padToBoundary = " ".repeat(1) + "B".repeat(4910); // pushes straddling chunk start inside [0, 4999)
+    // Purely neutral prefix inside window (0.0), followed by strongly cautious suffix AFTER cutoff (-1.0)
+    const straddlePrefix = "Neutral wording inside the scored window before cutoff. ";
     const straddleSuffix = "cautious constraints headwinds bottleneck regulatory volatility cost pressure slowdown risk";
     const straddleChunk = `${straddlePrefix}${straddleSuffix}`;
     const fullStraddleBody = `${p1Text}\n\n${padToBoundary}\n\n${straddleChunk}`;
@@ -899,6 +901,22 @@ describe("Multi-Source Adapters & 4-Type Signal Engine", () => {
         straddleChunk,
       ],
     );
+
+    // Also insert an article whose 8000-char title exhausts the entire scoring budget -> must cite "title" with chunkId undefined (NOT unscored body chunk!)
+    const hugeTitle = `Microsoft cautious headwinds constraints bottleneck ${"Z".repeat(7960)}`;
+    const unscoredBody = "Unscored body paragraph that never entered the 8000-char scoring window.";
+    const hugeTitleRaw = await pool.query<{ id: string }>(
+      `INSERT INTO raw_items (source_id, external_id, content_hash, url, title, published_at, body_text)
+       VALUES ($1, 'msft-huge-title', 'msft-huge-title-hash', 'https://blogs.microsoft.com/huge-title', $2, '2026-12-09T10:00:00Z'::timestamptz, $3)
+       RETURNING id`,
+      [msftBlogId, hugeTitle, unscoredBody],
+    );
+    await pool.query(
+      `INSERT INTO evidence_chunks (raw_item_id, company_id, location_ref, char_start, char_end, quote_text)
+       VALUES ($1, $2, 'p_unscored', 0, $3, $4)`,
+      [Number(hugeTitleRaw.rows[0]!.id), msftId, unscoredBody.length, unscoredBody],
+    );
+
     const msftWinSigs = await detectSignals(pool, {
       ticker: "MSFT",
       asOfDate: new Date("2026-12-15T23:59:59Z"),
@@ -907,6 +925,9 @@ describe("Multi-Source Adapters & 4-Type Signal Engine", () => {
     expect(msftWinTone).toBeDefined();
     const straddleRef = msftWinTone!.evidenceRefs.find((r) => r.url === "https://blogs.microsoft.com/straddle")!;
     expect(straddleRef.locationRef).toBe("p_in_window");
+    const hugeTitleRef = msftWinTone!.evidenceRefs.find((r) => r.url === "https://blogs.microsoft.com/huge-title")!;
+    expect(hugeTitleRef.chunkId).toBeUndefined();
+    expect(hugeTitleRef.locationRef).toBe("title");
 
     // Verify 003_seed_sources_v2.sql upgrades legacy main YouTube config without overwriting user `official: false` or `enabled: false`
     const { readFile } = await import("node:fs/promises");
