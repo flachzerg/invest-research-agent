@@ -1,12 +1,12 @@
 import os from "node:os";
 import path from "node:path";
+import { Pool } from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { loadConfig } from "../src/config.js";
 import { runIngestion } from "../src/modules/data-engine/ingestion/runner.js";
 import type { SourceAdapter } from "../src/modules/data-engine/ingestion/types.js";
 import { detectSignals } from "../src/modules/data-engine/signals/detector.js";
 import { runMigrations } from "../src/modules/data-engine/storage/migrate.js";
-import { createPool } from "../src/modules/data-engine/storage/pool.js";
 import { getCompanyByTicker, queryFinancialTrends } from "../src/modules/data-engine/storage/queries.js";
 import { runValuationModel } from "../src/modules/tools/valuation.js";
 import { verifyAndFinalizeReport } from "../src/modules/verifier/verifier.js";
@@ -14,21 +14,47 @@ import { createConfiguredModelRuntime } from "../src/runtime/pi/provider.js";
 import { runResearchSession } from "../src/runtime/pi/session-runner.js";
 import { createAssistantMessageEventStream, type AssistantMessage, type Model, type Api } from "@earendil-works/pi-ai";
 
+const SCHEMA = `test_integ_${Date.now()}`;
 const cfg = loadConfig();
-const pool = createPool(cfg.databaseUrl);
+
+function buildSandboxedDatabaseUrl(baseUrl: string, schemaName: string): string {
+  const parsed = new URL(baseUrl);
+  const existing = (parsed.searchParams.get("options") ?? "")
+    .replace(/(?:^|\s)-c\s+search_path=\S+/gi, "")
+    .replace(/(?:^|\s)--search_path=\S+/gi, "")
+    .trim();
+  parsed.searchParams.set(
+    "options",
+    existing ? `${existing} -c search_path=${schemaName},public` : `-c search_path=${schemaName},public`,
+  );
+  return parsed.toString();
+}
 
 describe("PostgreSQL + Pi Headless Runtime Integration", () => {
+  const adminPool = new Pool({ connectionString: cfg.databaseUrl });
+  const pool = new Pool({
+    connectionString: buildSandboxedDatabaseUrl(cfg.databaseUrl, SCHEMA),
+  });
+
   beforeAll(async () => {
+    await adminPool.query(`CREATE SCHEMA IF NOT EXISTS "${SCHEMA}"`);
+    const cur = await pool.query<{ s: string }>("SELECT current_schema() AS s");
+    if (cur.rows[0]?.s !== SCHEMA) {
+      throw new Error(`Expected test schema "${SCHEMA}", got "${cur.rows[0]?.s}"`);
+    }
     await runMigrations(pool);
   });
 
   afterAll(async () => {
     await pool.end();
+    await adminPool.query(`DROP SCHEMA IF EXISTS "${SCHEMA}" CASCADE`);
+    await adminPool.end();
   });
 
   it("idempotently migrates all 14 tables and seeds 6 companies", async () => {
     const tables = await pool.query<{ table_name: string }>(
-      `SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'`,
+      `SELECT table_name FROM information_schema.tables WHERE table_schema = $1`,
+      [SCHEMA],
     );
     const names = new Set(tables.rows.map((r) => r.table_name));
     for (const expected of [
@@ -320,8 +346,193 @@ describe("PostgreSQL + Pi Headless Runtime Integration", () => {
     expect(sessionRes.markdown).toContain("## 幻觉自查统计");
     expect(sessionRes.markdown).toContain("## 证据附录");
 
-    // Re-verify idempotently
-    const reVerified = await verifyAndFinalizeReport(pool, { reportId: sessionRes.reportId! });
+    // 5. DB reports.report_path MUST never store a machine-specific absolute filesystem path
+    const persistedPathRow = await pool.query<{ report_path: string | null }>(
+      "SELECT report_path FROM reports WHERE id = $1",
+      [sessionRes.reportId!],
+    );
+    expect(persistedPathRow.rows[0]!.report_path).toBeNull();
+
+    // Workspace-internal absolute outputPath must normalize to portable POSIX relative path in DB
+    const relOutPath = path.join(process.cwd(), "reports", ".tmp-verify-path-test.md");
+    const relVerified = await verifyAndFinalizeReport(pool, {
+      reportId: sessionRes.reportId!,
+      outputPath: relOutPath,
+    });
+    expect(relVerified.reportPath).toBe("reports/.tmp-verify-path-test.md");
+    const relPathRow = await pool.query<{ report_path: string | null }>(
+      "SELECT report_path FROM reports WHERE id = $1",
+      [sessionRes.reportId!],
+    );
+    expect(relPathRow.rows[0]!.report_path).toBe("reports/.tmp-verify-path-test.md");
+    const { unlink } = await import("node:fs/promises");
+    await unlink(relOutPath).catch(() => {});
+
+    // Re-verify idempotently with external tmp outputPath must NOT overwrite portable DB path
+    const reVerified = await verifyAndFinalizeReport(pool, {
+      reportId: sessionRes.reportId!,
+      outputPath: path.join(os.tmpdir(), "invest-research-test-nvda-reverify.md"),
+    });
     expect(reVerified.quotePassRate).toBe(1);
+    const preservedPathRow = await pool.query<{ report_path: string | null }>(
+      "SELECT report_path FROM reports WHERE id = $1",
+      [sessionRes.reportId!],
+    );
+    expect(preservedPathRow.rows[0]!.report_path).toBe("reports/.tmp-verify-path-test.md");
+
+    // Empty AND abstain-only reports MUST fail verification (never 0/0 = 100% passed)
+    for (const [label, body] of [
+      ["empty", ""],
+      ["abstain-only", "## 1. 摘要\n- 数据不足/未知。"],
+    ] as const) {
+      const rpt = await pool.query<{ id: string }>(
+        `INSERT INTO reports (company_id, as_of_date, model_id, prompt_version, markdown_content, verification_status)
+         VALUES ((SELECT id FROM companies WHERE ticker = 'NVDA'), $1::timestamptz, $2, 'v2.0', $3, 'pending')
+         RETURNING id`,
+        [cutoff.toISOString(), `test/${label}`, body],
+      );
+      const v = await verifyAndFinalizeReport(pool, { reportId: Number(rpt.rows[0]!.id) });
+      expect(v.verificationStatus).toBe("failed");
+      expect(v.citationCoverage).toBe(0);
+      expect(v.blockedSamples.some((b) => b.category === "empty_report")).toBe(true);
+    }
+
+    // Multi-turn session whose final assistant turn is blank MUST fail (never falling back to earlier assistant text)
+    const { modelRuntime: blankRt } = await createConfiguredModelRuntime(
+      { ...cfg, llmProvider: "mock-blank-provider", llmModel: "mock-blank" },
+      { requireApiKey: false },
+    );
+    let blankTurn = 0;
+    blankRt.registerProvider("mock-blank-provider", {
+      name: "Mock Blank Final Turn",
+      apiKey: "mock-key",
+      api: "openai-completions",
+      baseUrl: "http://localhost/mock",
+      models: [
+        {
+          id: "mock-blank",
+          name: "mock-blank",
+          api: "openai-completions",
+          reasoning: false,
+          input: ["text"],
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+          contextWindow: 32000,
+          maxTokens: 4096,
+        },
+      ],
+      streamSimple(model: Model<Api>) {
+        const stream = createAssistantMessageEventStream();
+        blankTurn += 1;
+        const turn = blankTurn;
+        queueMicrotask(() => {
+          if (turn === 1) {
+            stream.push({
+              type: "done",
+              reason: "toolUse",
+              message: {
+                role: "assistant",
+                content: [
+                  { type: "text", text: "Earlier intermediate reasoning draft that must NOT become final report." },
+                  { type: "toolCall", id: "tc_blank_1", name: "get_signals", arguments: { company: "NVDA" } },
+                ],
+                api: model.api,
+                provider: model.provider,
+                model: model.id,
+                usage: { input: 5, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 10, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+                stopReason: "toolUse",
+                timestamp: Date.now(),
+              },
+            });
+          } else {
+            stream.push({
+              type: "done",
+              reason: "stop",
+              message: {
+                role: "assistant",
+                content: [{ type: "text", text: "   " }],
+                api: model.api,
+                provider: model.provider,
+                model: model.id,
+                usage: { input: 5, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 5, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+                stopReason: "stop",
+                timestamp: Date.now(),
+              },
+            });
+          }
+          stream.end();
+        });
+        return stream;
+      },
+    });
+    const blankModel = blankRt.getModel("mock-blank-provider", "mock-blank")!;
+    await expect(
+      runResearchSession({
+        pool,
+        config: cfg,
+        ticker: "NVDA",
+        asOfDate: cutoff,
+        mode: "report",
+        modelRuntimeOverride: { modelRuntime: blankRt, model: blankModel },
+      }),
+    ).rejects.toThrow(/empty final response/i);
+    blankRt.dispose();
+
+    // Provider error stopReason MUST reject cleanly without persisting a report
+    const { modelRuntime: errRt } = await createConfiguredModelRuntime(
+      { ...cfg, llmProvider: "mock-err-provider", llmModel: "mock-err" },
+      { requireApiKey: false },
+    );
+    errRt.registerProvider("mock-err-provider", {
+      name: "Mock Error Provider",
+      apiKey: "mock-key",
+      api: "openai-completions",
+      baseUrl: "http://localhost/mock",
+      models: [
+        {
+          id: "mock-err",
+          name: "mock-err",
+          api: "openai-completions",
+          reasoning: false,
+          input: ["text"],
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+          contextWindow: 32000,
+          maxTokens: 4096,
+        },
+      ],
+      streamSimple(model: Model<Api>) {
+        const stream = createAssistantMessageEventStream();
+        queueMicrotask(() => {
+          stream.push({
+            type: "error",
+            reason: "error",
+            error: {
+              role: "assistant",
+              content: [],
+              api: model.api,
+              provider: model.provider,
+              model: model.id,
+              usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+              stopReason: "error",
+              errorMessage: "Simulated 400 provider error",
+              timestamp: Date.now(),
+            },
+          });
+          stream.end();
+        });
+        return stream;
+      },
+    });
+    const errModel = errRt.getModel("mock-err-provider", "mock-err")!;
+    await expect(
+      runResearchSession({
+        pool,
+        config: cfg,
+        ticker: "NVDA",
+        asOfDate: cutoff,
+        mode: "report",
+        modelRuntimeOverride: { modelRuntime: errRt, model: errModel },
+      }),
+    ).rejects.toThrow(/Simulated 400 provider error/i);
+    errRt.dispose();
   });
 });

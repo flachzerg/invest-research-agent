@@ -10,6 +10,9 @@
   "scripts": {
     "cli": "node --use-env-proxy --import tsx src/interfaces/cli/index.ts",
     "api": "node --use-env-proxy --import tsx src/interfaces/api/server.ts",
+    "backtest": "node --use-env-proxy --import tsx scripts/run-backtest.ts",
+    "db:export-seed": "node --import tsx scripts/export-seed.ts",
+    "db:restore-seed": "node --import tsx scripts/restore-seed.ts",
     "web:dev": "pnpm --filter @invest-research/web dev",
     "web:build": "pnpm --filter @invest-research/web build",
     "typecheck": "tsc --noEmit",

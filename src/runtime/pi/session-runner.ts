@@ -17,7 +17,11 @@ import { getCompanyByTicker } from "../../modules/data-engine/storage/queries.js
 import { MemoryService, WorkingMemory } from "../../modules/memory/index.js";
 import { createDomainTools } from "../../modules/tools/definitions.js";
 import { TemporalGuardrailService } from "../../modules/tools/guardrails.js";
-import { verifyAndFinalizeReport, type VerificationSummary } from "../../modules/verifier/verifier.js";
+import {
+  toPortableReportPath,
+  verifyAndFinalizeReport,
+  type VerificationSummary,
+} from "../../modules/verifier/verifier.js";
 import { createContextMemoryExtension } from "./extensions/context-memory.js";
 import { createResearchToolsExtension } from "./extensions/research-tools.js";
 import { createTemporalGuardrailExtension } from "./extensions/temporal-guardrail.js";
@@ -61,22 +65,18 @@ export interface RunResearchSessionResult {
   workingState: ReturnType<WorkingMemory["snapshot"]>;
 }
 
-function extractAssistantResponseText(messages: ReadonlyArray<{ role?: string; content?: unknown }>): string {
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const msg = messages[i];
-    if (msg?.role !== "assistant") continue;
-    if (typeof msg.content === "string" && msg.content.trim()) return msg.content.trim();
-    if (Array.isArray(msg.content)) {
-      const text = msg.content
-        .map((part) =>
-          part && typeof part === "object" && (part as { type?: string }).type === "text"
-            ? String((part as { text?: unknown }).text ?? "")
-            : "",
-        )
-        .join("\n")
-        .trim();
-      if (text.length > 0) return text;
-    }
+function extractTextFromAssistantMessage(msg: { role?: string; content?: unknown } | undefined): string {
+  if (!msg || msg.role !== "assistant") return "";
+  if (typeof msg.content === "string") return msg.content.trim();
+  if (Array.isArray(msg.content)) {
+    return msg.content
+      .map((part) =>
+        part && typeof part === "object" && (part as { type?: string }).type === "text"
+          ? String((part as { text?: unknown }).text ?? "")
+          : "",
+      )
+      .join("\n")
+      .trim();
   }
   return "";
 }
@@ -223,65 +223,82 @@ export async function runResearchSession(
     options.prompt?.trim() ||
     `请针对 ${company.name} (${company.ticker})，在严格时间截断 as_of_date = ${asOfDate.toISOString()} 下，调用工具核验最新财务趋势、关键信号、领导层与人才动态、多源证据及估值情景，并撰写一份完整的可核验基本面投研报告。`;
 
-  try {
-    await session.prompt(userPrompt);
-  } catch (err) {
-    const safeMsg = formatLlmError(err, config);
-    onEvent?.({ type: "error", data: { message: safeMsg } });
-    throw new Error(safeMsg);
-  } finally {
-    unsubscribe();
-  }
-
-  const rawMarkdown = extractAssistantResponseText(session.messages as any);
   let reportId: number | null = null;
   let verification: VerificationSummary | null = null;
-  let finalMarkdown = rawMarkdown;
+  let finalMarkdown = "";
 
-  if (mode === "report") {
-    const compiledPkg = latestContextPackage as ContextPackage | null;
-    const reportPath =
-      options.outputPath ??
-      path.join(cwd, "reports", `${company.ticker}_${asOfDate.toISOString().slice(0, 10)}.md`);
+  try {
+    const promptStartIdx = session.messages.length;
+    try {
+      await session.prompt(userPrompt);
+    } catch (err) {
+      const safeMsg = formatLlmError(err, config);
+      onEvent?.({ type: "error", data: { message: safeMsg } });
+      throw new Error(safeMsg);
+    }
 
-    const insertRes = await pool.query<{ id: string }>(
-      `INSERT INTO reports (company_id, as_of_date, model_id, prompt_version, markdown_content, report_path, verification_status)
-       VALUES ($1, $2::timestamptz, $3, $4, $5, $6, 'pending')
-       RETURNING id`,
-      [
-        company.id,
-        asOfDate.toISOString(),
-        `${model.provider}/${model.id}`,
-        compiledPkg?.promptVersion ?? "v2.0",
-        rawMarkdown,
-        reportPath,
-      ],
-    );
-    reportId = Number(insertRes.rows[0]!.id);
+    // Scope extraction strictly to the final assistant message produced by THIS prompt turn
+    // so an empty or errored final turn can never fall back to an earlier draft or prior chat reply.
+    const currentTurnMessages = (session.messages as Array<Record<string, unknown>>).slice(promptStartIdx);
+    const lastAssistant = [...currentTurnMessages].reverse().find((m) => m?.role === "assistant");
+    const rawMarkdown = extractTextFromAssistantMessage(lastAssistant);
+    if (!lastAssistant || lastAssistant.stopReason === "error" || rawMarkdown.length === 0) {
+      const providerErr =
+        typeof lastAssistant?.errorMessage === "string" && lastAssistant.errorMessage.trim()
+          ? formatLlmError(new Error(lastAssistant.errorMessage), config)
+          : "LLM provider returned an empty final response with no report content.";
+      onEvent?.({ type: "error", data: { message: providerErr } });
+      throw new Error(`Research session failed (${model.provider}/${model.id}): ${providerErr}`);
+    }
+    finalMarkdown = rawMarkdown;
 
-    await Promise.all([
-      guardrails.attachReportIdToTraces(reportId),
-      compiler.attachReportId(runId, reportId),
-    ]);
+    if (mode === "report") {
+      const compiledPkg = latestContextPackage as ContextPackage | null;
+      const defaultRelPath = path.posix.join("reports", `${company.ticker}_${asOfDate.toISOString().slice(0, 10)}.md`);
+      const fsOutputPath = options.outputPath ? path.resolve(cwd, options.outputPath) : path.resolve(cwd, defaultRelPath);
+      const persistedReportPath = toPortableReportPath(fsOutputPath, cwd);
 
-    verification = await verifyAndFinalizeReport(pool, {
-      reportId,
-      outputPath: reportPath,
-    });
-    finalMarkdown = verification.finalMarkdown;
+      const insertRes = await pool.query<{ id: string }>(
+        `INSERT INTO reports (company_id, as_of_date, model_id, prompt_version, markdown_content, report_path, verification_status)
+         VALUES ($1, $2::timestamptz, $3, $4, $5, $6, 'pending')
+         RETURNING id`,
+        [
+          company.id,
+          asOfDate.toISOString(),
+          `${model.provider}/${model.id}`,
+          compiledPkg?.promptVersion ?? "v2.0",
+          rawMarkdown,
+          persistedReportPath,
+        ],
+      );
+      reportId = Number(insertRes.rows[0]!.id);
 
-    await memoryService.recordEpisodicFromReport({
-      companyId: company.id,
-      reportId,
-      asOfDate,
-      markdown: finalMarkdown,
-      watchedSignals: (compiledPkg?.signals ?? []).map((s) => s.signalType),
-    });
-  }
+      await Promise.all([
+        guardrails.attachReportIdToTraces(reportId),
+        compiler.attachReportId(runId, reportId),
+      ]);
 
-  session.dispose();
-  if (!options.modelRuntimeOverride) {
-    modelRuntime.dispose();
+      verification = await verifyAndFinalizeReport(pool, {
+        reportId,
+        outputPath: fsOutputPath,
+        persistedReportPath,
+      });
+      finalMarkdown = verification.finalMarkdown;
+
+      await memoryService.recordEpisodicFromReport({
+        companyId: company.id,
+        reportId,
+        asOfDate,
+        markdown: finalMarkdown,
+        watchedSignals: (compiledPkg?.signals ?? []).map((s) => s.signalType),
+      });
+    }
+  } finally {
+    unsubscribe();
+    session.dispose();
+    if (!options.modelRuntimeOverride) {
+      modelRuntime.dispose();
+    }
   }
 
   const result: RunResearchSessionResult = {

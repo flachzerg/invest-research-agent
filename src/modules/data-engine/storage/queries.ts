@@ -496,6 +496,7 @@ export async function getSignals(
      JOIN companies c ON c.id = s.company_id
      WHERE s.company_id = $1
        AND s.as_of_date <= $2::timestamptz
+       AND s.event_window_end <= $2::timestamptz
        AND ($3::timestamptz IS NULL OR s.event_window_end >= $3::timestamptz)
        AND s.confidence >= $4
      ORDER BY s.as_of_date DESC, s.confidence DESC, s.id DESC

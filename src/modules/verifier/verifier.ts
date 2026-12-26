@@ -6,7 +6,13 @@ import type { ValuationModelResult } from "../tools/valuation.js";
 import { parseReportMarkdown } from "./parser.js";
 
 export interface BlockedSample {
-  category: "uncited_claim" | "invalid_citation" | "unverified_quote" | "numeric_mismatch" | "tier_violation";
+  category:
+    | "empty_report"
+    | "uncited_claim"
+    | "invalid_citation"
+    | "unverified_quote"
+    | "numeric_mismatch"
+    | "tier_violation";
   lineNumber: number;
   excerpt: string;
   reason: string;
@@ -49,7 +55,24 @@ interface ResolvedFinMeta {
   disclosedAt: string;
   value: number;
   unit: string;
+  xbrlTag: string | null;
   sourceUrl: string | null;
+}
+
+function describeFinancialProvenance(xbrlTag: string | null): { tier: 1 | 3; label: string } {
+  const tag = (xbrlTag ?? "").toLowerCase();
+  const isYahoo = tag.includes("yahoo-finance");
+  const isDerived = tag.startsWith("derived");
+  if (isYahoo) {
+    return {
+      tier: 3,
+      label: isDerived ? "Yahoo Finance Fallback (Derived)" : "Yahoo Finance Fallback",
+    };
+  }
+  return {
+    tier: 1,
+    label: isDerived ? "SEC EDGAR XBRL (Derived)" : "SEC EDGAR XBRL",
+  };
 }
 
 function numbersMatchWithinTolerance(reported: number, reference: number, isPercent: boolean): boolean {
@@ -99,9 +122,19 @@ function collectValuationRefNumbers(valuations: ValuationModelResult[]) {
   return { absolute, percent, availableCases };
 }
 
+export function toPortableReportPath(filePath: string, cwd = process.cwd()): string | null {
+  const root = path.resolve(cwd);
+  const abs = path.resolve(root, filePath);
+  const rel = path.relative(root, abs);
+  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
+    return null;
+  }
+  return rel.split(path.sep).join("/");
+}
+
 export async function verifyAndFinalizeReport(
   pool: Pool,
-  options: { reportId: number; outputPath?: string },
+  options: { reportId: number; outputPath?: string; persistedReportPath?: string | null },
 ): Promise<VerificationSummary> {
   const reportRes = await pool.query<{
     id: string;
@@ -174,6 +207,7 @@ export async function verifyAndFinalizeReport(
       disclosedAt: fm.disclosedAt,
       value: fm.value,
       unit: fm.unit,
+      xbrlTag: fm.xbrlTag,
       sourceUrl: fm.sourceUrl,
     });
   }
@@ -186,10 +220,11 @@ export async function verifyAndFinalizeReport(
       disclosed_at: string;
       value: string;
       unit: string;
+      xbrl_tag: string | null;
       source_url: string | null;
     }>(
       `SELECT id, metric_name, fiscal_period, period_type, disclosed_at::text AS disclosed_at,
-              value::text AS value, unit, source_url
+              value::text AS value, unit, xbrl_tag, source_url
        FROM financial_metrics
        WHERE id = ANY($1::bigint[]) AND company_id = $2 AND disclosed_at <= $3::timestamptz`,
       [Array.from(allFinIds), companyId, asOfDate.toISOString()],
@@ -205,6 +240,7 @@ export async function verifyAndFinalizeReport(
           disclosedAt: new Date(r.disclosed_at).toISOString(),
           value: Number(r.value),
           unit: r.unit,
+          xbrlTag: r.xbrl_tag,
           sourceUrl: r.source_url,
         });
       }
@@ -378,16 +414,33 @@ export async function verifyAndFinalizeReport(
     }
   }
 
-  const citationCoverage = totalClaims > 0 ? Number((citedClaims / totalClaims).toFixed(4)) : 1;
+  // Require at least 1 verifiable non-abstain claim so empty or abstain-only stubs cannot game 100% passed.
+  const isEmptyReport = parsed.bodyMarkdown.trim().length === 0 || totalClaims === 0;
+  if (isEmptyReport) {
+    blockedSamples.push({
+      category: "empty_report",
+      lineNumber: 1,
+      excerpt: parsed.bodyMarkdown.trim().slice(0, 80) || "(empty body)",
+      reason: "报告正文为空或缺少任何非拒答的可核查陈述，无法通过校验",
+    });
+  }
+
+  const citationCoverage = isEmptyReport
+    ? 0
+    : totalClaims > 0
+      ? Number((citedClaims / totalClaims).toFixed(4))
+      : 1;
   const quotePassRate = totalQuotes > 0 ? Number((verifiedQuotes / totalQuotes).toFixed(4)) : 1;
   const numericPassRate = totalNumbers > 0 ? Number((verifiedNumbers / totalNumbers).toFixed(4)) : 1;
 
   const verificationStatus: "passed" | "passed_with_warnings" | "failed" =
-    citationCoverage >= 0.85 && quotePassRate === 1 && numericPassRate >= 0.9 && tierViolations === 0
-      ? "passed"
-      : citationCoverage >= 0.5 && quotePassRate >= 0.5
-        ? "passed_with_warnings"
-        : "failed";
+    isEmptyReport
+      ? "failed"
+      : citationCoverage >= 0.85 && quotePassRate === 1 && numericPassRate >= 0.9 && tierViolations === 0
+        ? "passed"
+        : citationCoverage >= 0.5 && quotePassRate >= 0.5
+          ? "passed_with_warnings"
+          : "failed";
 
   const pct = (v: number) => `${(v * 100).toFixed(1)}%`;
   const auditLines = [
@@ -425,23 +478,45 @@ export async function verifyAndFinalizeReport(
     for (const finId of Array.from(allFinIds).sort((a, b) => a - b)) {
       const fm = validFins.get(finId);
       if (!fm) continue;
+      const prov = describeFinancialProvenance(fm.xbrlTag);
+      const tagNote = fm.xbrlTag ? `, \`${fm.xbrlTag}\`` : "";
       const link = fm.sourceUrl
-        ? `[SEC EDGAR (${fm.metricName} ${fm.fiscalPeriod}), ${fm.disclosedAt.slice(0, 10)}, ${fm.periodType}](${fm.sourceUrl})`
-        : `SEC EDGAR (${fm.metricName} ${fm.fiscalPeriod}, ${fm.disclosedAt.slice(0, 10)}, ${fm.periodType})`;
-      appendixLines.push(`- \`[fin:${fm.metricId}]\` (Tier 1) ${link} — \`${fm.value} ${fm.unit}\``);
+        ? `[${prov.label} (${fm.metricName} ${fm.fiscalPeriod}), ${fm.disclosedAt.slice(0, 10)}, ${fm.periodType}](${fm.sourceUrl})`
+        : `${prov.label} (${fm.metricName} ${fm.fiscalPeriod}, ${fm.disclosedAt.slice(0, 10)}, ${fm.periodType})`;
+      appendixLines.push(`- \`[fin:${fm.metricId}]\` (Tier ${prov.tier}) ${link} — \`${fm.value} ${fm.unit}\`${tagNote}`);
     }
   }
 
   const finalMarkdown = `${mutableLines.join("\n").trim()}\n${auditLines.join("\n")}\n${appendixLines.join("\n")}\n`;
-  const resolvedPath = options.outputPath ?? reportRow.report_path ?? null;
-  if (resolvedPath) {
-    await mkdir(path.dirname(resolvedPath), { recursive: true });
-    await writeFile(resolvedPath, finalMarkdown, "utf8");
+  const fsWritePath = options.outputPath
+    ? path.resolve(process.cwd(), options.outputPath)
+    : reportRow.report_path
+      ? path.isAbsolute(reportRow.report_path)
+        ? reportRow.report_path
+        : path.resolve(process.cwd(), reportRow.report_path)
+      : null;
+
+  if (fsWritePath) {
+    await mkdir(path.dirname(fsWritePath), { recursive: true });
+    await writeFile(fsWritePath, finalMarkdown, "utf8");
   }
+
+  // Keep reports.report_path portable (workspace-relative POSIX path) and never overwrite it with
+  // a machine-specific absolute path (e.g., os.tmpdir() outputs or resolved cwd paths).
+  const dbReportPath =
+    options.persistedReportPath !== undefined
+      ? options.persistedReportPath === null
+        ? null
+        : toPortableReportPath(options.persistedReportPath)
+      : options.outputPath
+        ? toPortableReportPath(options.outputPath)
+        : reportRow.report_path
+          ? (toPortableReportPath(reportRow.report_path) ?? reportRow.report_path)
+          : null;
 
   await pool.query(
     "UPDATE reports SET markdown_content = $2, report_path = COALESCE($3, report_path), verification_status = $4 WHERE id = $1",
-    [options.reportId, finalMarkdown, resolvedPath, verificationStatus],
+    [options.reportId, finalMarkdown, dbReportPath, verificationStatus],
   );
 
   const logRes = await pool.query<{ id: string }>(
@@ -486,6 +561,6 @@ export async function verifyAndFinalizeReport(
     tierViolations,
     blockedSamples,
     finalMarkdown,
-    reportPath: resolvedPath,
+    reportPath: dbReportPath ?? reportRow.report_path ?? null,
   };
 }
