@@ -69,9 +69,11 @@ export class TwitterXAdapter implements SourceAdapter {
           seenHashes.add(contentHash);
 
           const isOfficialExecutive = item.isOfficialExecutive === true;
-          const officialTickers = isOfficialExecutive
-            ? (item.officialTickers ?? hints).map((t) => t.toUpperCase())
-            : [];
+          // Official attribution requires explicit officialTickers; never infer from multi-company companyTickersHint.
+          const officialTickers =
+            isOfficialExecutive && Array.isArray(item.officialTickers)
+              ? item.officialTickers.map((t) => t.toUpperCase())
+              : [];
           rawItems.push({
             sourceId: source.id,
             sourceType: "twitter_x",
@@ -114,9 +116,11 @@ export class TwitterXAdapter implements SourceAdapter {
       const hints = (feed.tickers ?? []).map((t) => t.toUpperCase());
       if (hints.length > 0 && !hints.some((t) => targetTickers.has(t))) continue;
       const isOfficialExecutive = feed.isOfficialExecutive === true;
-      const officialTickers = isOfficialExecutive
-        ? (feed.officialTickers ?? hints).map((t) => t.toUpperCase())
-        : [];
+      // Official attribution requires explicit officialTickers; never infer from multi-company tickers hint.
+      const officialTickers =
+        isOfficialExecutive && Array.isArray(feed.officialTickers)
+          ? feed.officialTickers.map((t) => t.toUpperCase())
+          : [];
       try {
         const res = await fetchWithRetry(
           feed.url,

@@ -325,7 +325,8 @@ export async function runIngestion(
         financialMetricsUpserted += 1;
       }
 
-      const isPlaceholder502Name = (name: string) => /Form 8-K Item 5\.02 Disclosure/i.test(name);
+      // Matches both legacy main ("SEC 8-K Item 5.02 Officer/Director Disclosure (...)") and v2 ("<TICKER> Form 8-K Item 5.02 Disclosure (...)")
+      const isPlaceholder502Name = (name: string) => /\b8-K\s+Item\s+5\.02\b.*\bDisclosure\b/i.test(name);
       for (const pe of result.peopleEvents) {
         const company = companyByTicker.get(pe.companyTicker);
         if (!company) continue;

@@ -440,9 +440,30 @@ describe("Multi-Source Adapters & 4-Type Signal Engine", () => {
     const accnLegacy = "0001045810-26-000889";
     const accnFin = "0001045810-26-000052";
 
-    // Seed a legacy main-style body-hashed SEC raw_item to verify upgrade dedup
+    // Seed legacy main-style body-hashed SEC raw_items AND legacy main 8-K 5.02 placeholder people_timeline row
     const secSrc = await pool.query<{ id: string }>("SELECT id FROM sources WHERE source_type = 'sec_edgar' LIMIT 1");
     const secSrcId = Number(secSrc.rows[0]!.id);
+    const nvdaRow = await pool.query<{ id: string }>("SELECT id FROM companies WHERE ticker = 'NVDA'");
+    const nvdaCompanyId = Number(nvdaRow.rows[0]!.id);
+    const legacyNamedRaw = await pool.query<{ id: string }>(
+      `INSERT INTO raw_items (source_id, external_id, content_hash, event_cluster_id, title, author, published_at, url, body_text)
+       VALUES ($1, $2, 'legacy-main-body-hash-888', $3, 'NVDA SEC 8-K filed 2026-01-23 (Items: 5.02)', 'NVIDIA Corporation',
+               '2026-01-23T21:00:00Z'::timestamptz, $4, 'Legacy main 8-K Item 5.02 filing body')
+       RETURNING id`,
+      [
+        secSrcId,
+        accnNamed,
+        `sec:NVDA:${accnNamed}`,
+        `https://www.sec.gov/Archives/edgar/data/1045810/${accnNamed.replace(/-/g, "")}/nvda-8k.htm`,
+      ],
+    );
+    await pool.query(
+      `INSERT INTO people_timeline (company_id, person_name, role, change_type, event_date, disclosed_at, evidence_tier, status, raw_item_id, summary)
+       VALUES ($1, 'SEC 8-K Item 5.02 Officer/Director Disclosure (2026-01-23)', 'Executive / Director',
+               'executive_disclosure_8k_502', '2026-01-23'::date, '2026-01-23T21:00:00Z'::timestamptz, 1, 'confirmed', $2,
+               'Legacy main placeholder 8-K 5.02 row')`,
+      [nvdaCompanyId, Number(legacyNamedRaw.rows[0]!.id)],
+    );
     await pool.query(
       `INSERT INTO raw_items (source_id, external_id, content_hash, event_cluster_id, title, author, published_at, url, body_text)
        VALUES ($1, $2, 'legacy-main-body-hash-889', $3, 'NVDA SEC 8-K filed 2026-02-01', 'NVIDIA Corporation',
@@ -491,6 +512,25 @@ describe("Multi-Source Adapters & 4-Type Signal Engine", () => {
             frame: "CY2026Q1",
             filingType: "10-Q",
             accessionNo: accnFin,
+            isAmended: false,
+            sourceUrl: "https://finance.yahoo.com/quote/NVDA/financials/",
+          },
+          {
+            companyTicker: "NVDA",
+            metricName: "gross_margin",
+            periodType: "QTD",
+            fiscalPeriod: "FY2027-Q1",
+            periodStart: "2026-01-26",
+            periodEnd: "2026-04-26",
+            filedDate: "2026-05-20",
+            acceptedAt: null,
+            disclosedAt: "2026-05-21T23:59:59.000Z",
+            value: 68.5,
+            unit: "percent",
+            xbrlTag: "derived-yahoo-finance:gross_profit/revenue",
+            frame: "CY2026Q1",
+            filingType: "10-Q",
+            accessionNo: null,
             isAmended: false,
             sourceUrl: "https://finance.yahoo.com/quote/NVDA/financials/",
           },
@@ -553,6 +593,23 @@ describe("Multi-Source Adapters & 4-Type Signal Engine", () => {
                   ],
                 },
               },
+              GrossProfit: {
+                units: {
+                  USD: [
+                    {
+                      start: "2026-01-26",
+                      end: "2026-04-26",
+                      val: 61_211_250_000,
+                      accn: accnFin,
+                      fy: 2027,
+                      fp: "Q1",
+                      form: "10-Q",
+                      filed: "2026-05-20",
+                      frame: "CY2026Q1",
+                    },
+                  ],
+                },
+              },
             },
           },
         }),
@@ -565,26 +622,32 @@ describe("Multi-Source Adapters & 4-Type Signal Engine", () => {
     }) as unknown as typeof fetch;
 
     const adapter = new SecEdgarAdapter(snapFile);
-    // 1. Live first: inserts official us-gaap:Revenues (81.615B) + placeholder 8-K 5.02 + dedups legacy 889
+    // 1. Live first: inserts official us-gaap:Revenues (81.615B) + derived gross_margin (75%), dedups legacy 888 & 889
     await runIngestion(pool, { tickers: ["NVDA"], adapters: [adapter], fetchImpl: liveFetch });
-    // 2. Snapshot fallback next: MUST NOT overwrite official XBRL with Yahoo 80B, MUST upgrade placeholder -> Persis Drell
+    // 2. Snapshot fallback next: MUST NOT overwrite official XBRL with Yahoo 80B or derived-yahoo-finance 68.5%,
+    //    and MUST replace legacy main placeholder ("SEC 8-K Item 5.02 Officer/Director Disclosure...") with Persis Drell
     await runIngestion(pool, { tickers: ["NVDA"], adapters: [adapter], fetchImpl: offlineFetch });
-    // 3. Live again: MUST NOT re-insert placeholder alongside Persis Drell or duplicate legacy raw_item
-    await runIngestion(pool, { tickers: ["NVDA"], adapters: [adapter], fetchImpl: liveFetch });
 
-    // Verify official XBRL metric stayed intact
-    const trends = await queryFinancialTrends(pool, {
+    // Assert IMMEDIATELY AFTER step 2 (before any step 3 live re-run) that official XBRL values & derived margin stayed intact!
+    const trendsAfterSnap = await queryFinancialTrends(pool, {
       ticker: "NVDA",
-      metrics: ["revenue"],
+      metrics: ["revenue", "gross_margin"],
       periodType: "QTD",
       asOfDate: new Date("2026-05-25T00:00:00Z"),
     });
-    const q1 = trends.metrics.find((m) => m.periodEnd === "2026-04-26");
-    expect(q1).toBeDefined();
-    expect(q1!.value).toBe(81_615_000_000);
-    expect(q1!.xbrlTag).toBe("us-gaap:Revenues");
+    const q1RevMid = trendsAfterSnap.metrics.find((m) => m.metricName === "revenue" && m.periodEnd === "2026-04-26");
+    expect(q1RevMid).toBeDefined();
+    expect(q1RevMid!.value).toBe(81_615_000_000);
+    expect(q1RevMid!.xbrlTag).toBe("us-gaap:Revenues");
+    const q1GmMid = trendsAfterSnap.metrics.find((m) => m.metricName === "gross_margin" && m.periodEnd === "2026-04-26");
+    expect(q1GmMid).toBeDefined();
+    expect(q1GmMid!.value).toBe(75);
+    expect(q1GmMid!.xbrlTag).toBe("derived:gross_profit/revenue");
 
-    // Verify Persis Drell replaced placeholder with strictly 1 people_timeline row for that filing
+    // 3. Live again: MUST NOT re-insert placeholder alongside Persis Drell or duplicate legacy raw_items
+    await runIngestion(pool, { tickers: ["NVDA"], adapters: [adapter], fetchImpl: liveFetch });
+
+    // Verify legacy main placeholder was cleanly replaced by Persis Drell (strictly 1 row)
     const peopleRows = await pool.query<{ person_name: string }>(
       `SELECT pt.person_name FROM people_timeline pt
        JOIN raw_items r ON r.id = pt.raw_item_id
@@ -593,12 +656,12 @@ describe("Multi-Source Adapters & 4-Type Signal Engine", () => {
     );
     expect(peopleRows.rows).toEqual([{ person_name: "Persis Drell" }]);
 
-    // Verify legacy raw_item was NOT duplicated
+    // Verify legacy raw_items were NOT duplicated
     const legacyCount = await pool.query<{ c: string }>(
-      "SELECT count(*)::text AS c FROM raw_items WHERE external_id = $1",
-      [accnLegacy],
+      "SELECT count(*)::text AS c FROM raw_items WHERE external_id = ANY($1::text[])",
+      [[accnNamed, accnLegacy]],
     );
-    expect(Number(legacyCount.rows[0]!.c)).toBe(1);
+    expect(Number(legacyCount.rows[0]!.c)).toBe(2);
   });
 
   it("enforces owner-company official attribution, Twitter/X executive path, and directional in-window chunk selection", async () => {
@@ -718,7 +781,7 @@ describe("Multi-Source Adapters & 4-Type Signal Engine", () => {
     const citedUrls = oaTone!.evidenceRefs.map((r) => r.url);
     expect(citedUrls).toContain("https://x.com/sama/status/3");
     expect(citedUrls).toContain("https://x.com/gdb/status/4");
-    // Cited chunk for x-oa-r1 MUST be within [0, 8000) and match cautious direction (not "one opportunity" or post-8000 tail)
+    // Verify cited chunk for x-oa-r1 is strictly inside scored window and matches cautious direction
     const r1Ref = oaTone!.evidenceRefs.find((r) => r.url === "https://x.com/sama/status/3")!;
     const chRow = await pool.query<{ char_start: number; quote_text: string }>(
       "SELECT char_start, quote_text FROM evidence_chunks WHERE id = $1 AND company_id = $2",
@@ -726,5 +789,144 @@ describe("Multi-Source Adapters & 4-Type Signal Engine", () => {
     );
     expect(chRow.rows[0]!.char_start).toBeLessThan(8000);
     expect(chRow.rows[0]!.quote_text).toContain("deeply cautious");
+
+    // Verify Twitter/X with isOfficialExecutive: true but OMITTED officialTickers does NOT leak to MSFT via multi-company hints (snapshot & RSS mirror)
+    const xLeakSnap = path.join(tmpDir, "x-leak.json");
+    await writeFile(
+      xLeakSnap,
+      JSON.stringify({
+        items: [
+          {
+            externalId: "x-multi-1",
+            author: "@sama",
+            publishedAt: "2026-10-05T10:00:00Z",
+            url: "https://x.com/sama/status/m1",
+            bodyText: "OpenAI and Microsoft celebrate robust confident scaling momentum.",
+            companyTickersHint: ["OPENAI", "MSFT"],
+            isOfficialExecutive: true,
+          },
+          {
+            externalId: "x-multi-2",
+            author: "@sama",
+            publishedAt: "2026-10-10T10:00:00Z",
+            url: "https://x.com/sama/status/m2",
+            bodyText: "OpenAI and Microsoft accelerate strong expanding capacity.",
+            companyTickersHint: ["OPENAI", "MSFT"],
+            isOfficialExecutive: true,
+          },
+          {
+            externalId: "x-multi-3",
+            author: "@sama",
+            publishedAt: "2026-12-05T10:00:00Z",
+            url: "https://x.com/sama/status/m3",
+            bodyText: "OpenAI and Microsoft face cautious constraints, headwinds, and bottleneck risk.",
+            companyTickersHint: ["OPENAI", "MSFT"],
+            isOfficialExecutive: true,
+          },
+          {
+            externalId: "x-multi-4",
+            author: "@sama",
+            publishedAt: "2026-12-10T10:00:00Z",
+            url: "https://x.com/sama/status/m4",
+            bodyText: "OpenAI and Microsoft note cautious regulatory uncertainty and cost pressure.",
+            companyTickersHint: ["OPENAI", "MSFT"],
+            isOfficialExecutive: true,
+          },
+        ],
+      }),
+    );
+    await runIngestion(pool, {
+      tickers: ["MSFT", "OPENAI"],
+      adapters: [new TwitterXAdapter(xLeakSnap)],
+      fetchImpl: noopFetch,
+    });
+    const msftMultiSigs = await detectSignals(pool, {
+      ticker: "MSFT",
+      asOfDate: new Date("2026-12-15T23:59:59Z"),
+    });
+    expect(msftMultiSigs.some((s) => s.signalType === "management_tone_shift")).toBe(false);
+
+    // Verify straddling chunk boundary + separate long title window alignment:
+    // A 3000-char separate title leaves only ~4999 chars of body in [0, 8000); a chunk straddling char 4999
+    // whose cautious terms only appear past char 5005 MUST NOT beat an earlier in-window cautious chunk!
+    const msftBlog = await pool.query<{ id: string }>(
+      "SELECT id FROM sources WHERE source_type = 'rss' AND name = 'Microsoft Official Blog' LIMIT 1",
+    );
+    const msftBlogId = Number(msftBlog.rows[0]!.id);
+    const longTitle = `Microsoft Quarterly Architecture Briefing ${"A".repeat(2958)}`; // 3000 chars
+    const p1Text = "Microsoft notes cautious headwinds."; // starts at 0, inside scored body window
+    const padToBoundary = " ".repeat(1) + "B".repeat(4920); // pushes straddling chunk start to ~4960 (< 4999)
+    const straddlePrefix = "Neutral transition wording inside window before cutoff. ";
+    const straddleSuffix = "cautious constraints headwinds bottleneck regulatory volatility cost pressure slowdown risk";
+    const straddleChunk = `${straddlePrefix}${straddleSuffix}`;
+    const fullStraddleBody = `${p1Text}\n\n${padToBoundary}\n\n${straddleChunk}`;
+
+    for (const [idx, ts, title, body] of [
+      [1, "2026-10-02T10:00:00Z", "MSFT Base 1", "Microsoft is confident in robust expansion and strong record momentum."],
+      [2, "2026-10-08T10:00:00Z", "MSFT Base 2", "Microsoft commits accelerating scaling investment and leading breakthrough."],
+      [3, "2026-12-06T10:00:00Z", "MSFT Recent 1", "Microsoft notes cautious supply constraints and macroeconomic headwinds."],
+    ] as const) {
+      const r = await pool.query<{ id: string }>(
+        `INSERT INTO raw_items (source_id, external_id, content_hash, url, title, published_at, body_text)
+         VALUES ($1, $2, $3, $4, $5, $6::timestamptz, $7) RETURNING id`,
+        [msftBlogId, `msft-win-${idx}`, `msft-win-hash-${idx}`, `https://blogs.microsoft.com/win-${idx}`, title, ts, body],
+      );
+      await pool.query(
+        `INSERT INTO evidence_chunks (raw_item_id, company_id, location_ref, char_start, char_end, quote_text)
+         VALUES ($1, $2, 'p1', 0, $3, $4)`,
+        [Number(r.rows[0]!.id), msftId, body.length, body],
+      );
+    }
+    const straddleRaw = await pool.query<{ id: string }>(
+      `INSERT INTO raw_items (source_id, external_id, content_hash, url, title, published_at, body_text)
+       VALUES ($1, 'msft-straddle', 'msft-straddle-hash', 'https://blogs.microsoft.com/straddle', $2, '2026-12-08T10:00:00Z'::timestamptz, $3)
+       RETURNING id`,
+      [msftBlogId, longTitle, fullStraddleBody],
+    );
+    const straddleRid = Number(straddleRaw.rows[0]!.id);
+    const straddleStart = fullStraddleBody.indexOf(straddleChunk);
+    await pool.query(
+      `INSERT INTO evidence_chunks (raw_item_id, company_id, location_ref, char_start, char_end, quote_text)
+       VALUES ($1, $2, 'p_in_window', 0, $3, $4),
+              ($1, $2, 'p_straddle', $5, $6, $7)`,
+      [
+        straddleRid,
+        msftId,
+        p1Text.length,
+        p1Text,
+        straddleStart,
+        straddleStart + straddleChunk.length,
+        straddleChunk,
+      ],
+    );
+    const msftWinSigs = await detectSignals(pool, {
+      ticker: "MSFT",
+      asOfDate: new Date("2026-12-15T23:59:59Z"),
+    });
+    const msftWinTone = msftWinSigs.find((s) => s.signalType === "management_tone_shift");
+    expect(msftWinTone).toBeDefined();
+    const straddleRef = msftWinTone!.evidenceRefs.find((r) => r.url === "https://blogs.microsoft.com/straddle")!;
+    expect(straddleRef.locationRef).toBe("p_in_window");
+
+    // Verify 003_seed_sources_v2.sql upgrades legacy main YouTube config without overwriting user `official: false` or `enabled: false`
+    const { readFile } = await import("node:fs/promises");
+    await pool.query(
+      `UPDATE sources
+       SET enabled = false,
+           config = '{"channels":[{"name":"NVIDIA","channelId":"UCHuiy8bXnmK5nisYHUd1J5g","tickers":["NVDA"]},{"name":"OpenAI","channelId":"UCXZCJLdBC09xxGZ6gcdrc6A","tickers":["OPENAI"]},{"name":"Google DeepMind","channelId":"UCP7jMXSY2xbc3KCAE0MHQ-A","tickers":["GOOGL"],"official":false},{"name":"User Custom","channelId":"UC_CUSTOM_123","tickers":["NVDA"],"official":false}]}'::jsonb
+       WHERE source_type = 'youtube' AND name = 'YouTube Official & Tech Channels'`,
+    );
+    const sql003 = await readFile(path.resolve(process.cwd(), "sql", "003_seed_sources_v2.sql"), "utf-8");
+    await pool.query(sql003);
+    const upgradedYt = await pool.query<{ enabled: boolean; config: { channels: Array<{ channelId: string; official?: boolean }> } }>(
+      `SELECT enabled, config FROM sources WHERE source_type = 'youtube' AND name = 'YouTube Official & Tech Channels'`,
+    );
+    expect(upgradedYt.rows[0]!.enabled).toBe(false);
+    const chMap = new Map(upgradedYt.rows[0]!.config.channels.map((c) => [c.channelId, c]));
+    expect(chMap.get("UCHuiy8bXnmK5nisYHUd1J5g")?.official).toBe(true); // legacy NVIDIA backfilled
+    expect(chMap.get("UCXZCJLdBC09xxGZ6gcdrc6A")?.official).toBe(true); // legacy OpenAI backfilled
+    expect(chMap.get("UCP7jMXSY2xbc3KCAE0MHQ-A")?.official).toBe(false); // explicit user false preserved!
+    expect(chMap.get("UC_CUSTOM_123")?.official).toBe(false); // user custom channel preserved!
+    expect(chMap.has("UCsMica-v34Irf9KVTh6xx-g")).toBe(true); // new default Microsoft Developer merged!
   });
 });

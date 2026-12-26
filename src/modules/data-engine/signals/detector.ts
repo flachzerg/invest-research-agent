@@ -108,49 +108,79 @@ export function computeSignalConfidence(
 
 const SCORING_CHAR_LIMIT = 8000;
 
-function buildArticleScoringText(title: string, bodyText: string): string {
+interface ArticleScoringWindow {
+  text: string;
+  scoredBodyEndOffset: number;
+}
+
+function buildArticleScoringWindow(title: string, bodyText: string): ArticleScoringWindow {
   const cleanTitle = title.trim();
-  const cleanBody = bodyText.trim();
-  if (!cleanBody) return cleanTitle.slice(0, SCORING_CHAR_LIMIT);
+  const bodyLeadTrim = bodyText.length - bodyText.trimStart().length;
+  const trimmedBody = bodyText.slice(bodyLeadTrim);
+  if (!trimmedBody) {
+    return { text: cleanTitle.slice(0, SCORING_CHAR_LIMIT), scoredBodyEndOffset: 0 };
+  }
   // Avoid double-counting title when body_text begins with the exact title (e.g. YouTube & arXiv adapters)
-  const combined =
-    cleanTitle && cleanBody.toLowerCase().startsWith(cleanTitle.toLowerCase())
-      ? cleanBody
-      : `${cleanTitle}\n${cleanBody}`;
-  return combined.slice(0, SCORING_CHAR_LIMIT);
+  if (!cleanTitle || trimmedBody.toLowerCase().startsWith(cleanTitle.toLowerCase())) {
+    const scoredBodyEndOffset = Math.min(bodyText.length, bodyLeadTrim + SCORING_CHAR_LIMIT);
+    return {
+      text: bodyText.slice(bodyLeadTrim, scoredBodyEndOffset),
+      scoredBodyEndOffset,
+    };
+  }
+  const prefix = `${cleanTitle}\n`;
+  if (prefix.length >= SCORING_CHAR_LIMIT) {
+    return {
+      text: prefix.slice(0, SCORING_CHAR_LIMIT),
+      scoredBodyEndOffset: bodyLeadTrim,
+    };
+  }
+  const bodyBudget = SCORING_CHAR_LIMIT - prefix.length;
+  const scoredBodyEndOffset = Math.min(bodyText.length, bodyLeadTrim + bodyBudget);
+  return {
+    text: `${prefix}${bodyText.slice(bodyLeadTrim, scoredBodyEndOffset)}`,
+    scoredBodyEndOffset,
+  };
 }
 
 async function selectBestContributingChunks(
   pool: Pool,
   companyId: number,
   rawItemIds: number[],
+  scoredBodyEndByRaw: Map<number, number>,
   scorer: (text: string) => number,
   shiftSign: 1 | -1,
 ): Promise<Map<number, { chunkId: number; locationRef: string }>> {
   const result = new Map<number, { chunkId: number; locationRef: string }>();
   if (rawItemIds.length === 0) return result;
-  // Restrict candidate chunks to the exact scored window (char_start < SCORING_CHAR_LIMIT)
-  // so cited chunks always originate from text that participated in article scoring.
   const rows = await pool.query<{
     raw_item_id: string;
     chunk_id: string;
     location_ref: string;
+    char_start: number;
+    char_end: number;
     quote_text: string;
   }>(
-    `SELECT ec.raw_item_id, ec.id AS chunk_id, ec.location_ref, ec.quote_text
+    `SELECT ec.raw_item_id, ec.id AS chunk_id, ec.location_ref, ec.char_start, ec.char_end, ec.quote_text
      FROM evidence_chunks ec
      WHERE ec.company_id = $1
        AND ec.raw_item_id = ANY($2::bigint[])
-       AND ec.char_start < $3
      ORDER BY ec.raw_item_id ASC, ec.id ASC`,
-    [companyId, rawItemIds, SCORING_CHAR_LIMIT],
+    [companyId, rawItemIds],
   );
 
-  // Rank chunks by directional alignment with shiftSign (aligned contribution > neutral > opposite)
+  // Score strictly the exact substring of each chunk that overlaps [0, scoredBodyEndOffset)
+  // so straddling chunks or text after a long prepended title can never win using unscored tail text.
   const bestRankByRaw = new Map<number, number>();
   for (const r of rows.rows) {
     const rid = Number(r.raw_item_id);
-    const directional = scorer(r.quote_text) * shiftSign;
+    const limitEnd = scoredBodyEndByRaw.get(rid) ?? SCORING_CHAR_LIMIT;
+    if (r.char_start >= limitEnd) continue;
+    const overlapEnd = Math.min(r.char_end, limitEnd);
+    const overlapLen = Math.max(0, overlapEnd - r.char_start);
+    if (overlapLen === 0) continue;
+    const overlapText = r.quote_text.slice(0, overlapLen);
+    const directional = scorer(overlapText) * shiftSign;
     const prev = bestRankByRaw.get(rid);
     if (prev === undefined || directional > prev) {
       bestRankByRaw.set(rid, directional);
@@ -592,17 +622,21 @@ export async function detectSignals(pool: Pool, options: SignalDetectionOptions)
   const recentSent = sentimentRows.rows.filter((r) => r.window_bucket === "recent");
   const baseSent = sentimentRows.rows.filter((r) => r.window_bucket === "baseline");
   if (recentSent.length >= 3 && baseSent.length >= 2) {
-    const scoredRecent = recentSent.map((item) => ({
-      item,
-      score: computeLexiconSentimentScore(buildArticleScoringText(item.title, item.body_text)),
-    }));
+    const scoredRecent = recentSent.map((item) => {
+      const win = buildArticleScoringWindow(item.title, item.body_text);
+      return {
+        item,
+        score: computeLexiconSentimentScore(win.text),
+        scoredBodyEndOffset: win.scoredBodyEndOffset,
+      };
+    });
     const recentScore = Number(
       (scoredRecent.reduce((sum, s) => sum + s.score, 0) / scoredRecent.length).toFixed(3),
     );
     const baselineScore = Number(
       (
         baseSent.reduce(
-          (sum, item) => sum + computeLexiconSentimentScore(buildArticleScoringText(item.title, item.body_text)),
+          (sum, item) => sum + computeLexiconSentimentScore(buildArticleScoringWindow(item.title, item.body_text).text),
           0,
         ) / baseSent.length
       ).toFixed(3),
@@ -623,13 +657,16 @@ export async function detectSignals(pool: Pool, options: SignalDetectionOptions)
           return Date.parse(b.item.published_at) - Date.parse(a.item.published_at);
         });
       const positiveContributors = directionalRecent.filter((s) => s.score * shiftSign > 0);
-      const topRecent = (positiveContributors.length > 0 ? positiveContributors : directionalRecent)
-        .slice(0, 10)
-        .map((s) => s.item);
+      const selectedEntries = (positiveContributors.length > 0 ? positiveContributors : directionalRecent).slice(0, 10);
+      const topRecent = selectedEntries.map((s) => s.item);
+      const scoredBodyEndByRaw = new Map<number, number>(
+        selectedEntries.map((s) => [Number(s.item.raw_item_id), s.scoredBodyEndOffset]),
+      );
       const bestChunks = await selectBestContributingChunks(
         pool,
         company.id,
         topRecent.map((r) => Number(r.raw_item_id)),
+        scoredBodyEndByRaw,
         computeLexiconSentimentScore,
         shiftSign,
       );
@@ -732,17 +769,21 @@ export async function detectSignals(pool: Pool, options: SignalDetectionOptions)
   const recentTone = toneRows.rows.filter((r) => r.window_bucket === "recent");
   const baseTone = toneRows.rows.filter((r) => r.window_bucket === "baseline");
   if (recentTone.length >= 2 && baseTone.length >= 2) {
-    const scoredRecentTone = recentTone.map((item) => ({
-      item,
-      score: computeManagementToneScore(buildArticleScoringText(item.title, item.body_text)),
-    }));
+    const scoredRecentTone = recentTone.map((item) => {
+      const win = buildArticleScoringWindow(item.title, item.body_text);
+      return {
+        item,
+        score: computeManagementToneScore(win.text),
+        scoredBodyEndOffset: win.scoredBodyEndOffset,
+      };
+    });
     const recentScore = Number(
       (scoredRecentTone.reduce((sum, s) => sum + s.score, 0) / scoredRecentTone.length).toFixed(3),
     );
     const baselineScore = Number(
       (
         baseTone.reduce(
-          (sum, item) => sum + computeManagementToneScore(buildArticleScoringText(item.title, item.body_text)),
+          (sum, item) => sum + computeManagementToneScore(buildArticleScoringWindow(item.title, item.body_text).text),
           0,
         ) / baseTone.length
       ).toFixed(3),
@@ -761,13 +802,16 @@ export async function detectSignals(pool: Pool, options: SignalDetectionOptions)
         return Date.parse(b.item.published_at) - Date.parse(a.item.published_at);
       });
       const positiveContributors = directionalTone.filter((s) => s.score * shiftSign > 0);
-      const topRecent = (positiveContributors.length > 0 ? positiveContributors : directionalTone)
-        .slice(0, 8)
-        .map((s) => s.item);
+      const selectedEntries = (positiveContributors.length > 0 ? positiveContributors : directionalTone).slice(0, 8);
+      const topRecent = selectedEntries.map((s) => s.item);
+      const scoredBodyEndByRaw = new Map<number, number>(
+        selectedEntries.map((s) => [Number(s.item.raw_item_id), s.scoredBodyEndOffset]),
+      );
       const bestChunks = await selectBestContributingChunks(
         pool,
         company.id,
         topRecent.map((r) => Number(r.raw_item_id)),
+        scoredBodyEndByRaw,
         computeManagementToneScore,
         shiftSign,
       );

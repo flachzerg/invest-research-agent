@@ -8,7 +8,8 @@ VALUES
   ('arxiv', 'arXiv Research Papers', 'https://export.arxiv.org/api/query', 'arxiv_org', 2, '论文与研究者单位变动', '{"max_results":8}'::jsonb, true)
 ON CONFLICT (source_type, name) DO NOTHING;
 
--- Merge newly added default YouTube channels by channelId without overwriting user-added channels or enabled state
+-- Merge newly added default YouTube channels by channelId and backfill missing `official` flag
+-- on known default official channels without overwriting explicit user `official: false` or enabled state.
 UPDATE sources s
 SET config = jsonb_set(
   s.config,
@@ -16,7 +17,18 @@ SET config = jsonb_set(
   (
     SELECT jsonb_agg(ch)
     FROM (
-      SELECT elem AS ch
+      SELECT
+        CASE
+          WHEN NOT (elem ? 'official')
+            AND elem->>'channelId' IN (
+              'UCHuiy8bXnmK5nisYHUd1J5g',
+              'UCXZCJLdBC09xxGZ6gcdrc6A',
+              'UCP7jMXSY2xbc3KCAE0MHQ-A',
+              'UCsMica-v34Irf9KVTh6xx-g'
+            )
+          THEN elem || '{"official":true}'::jsonb
+          ELSE elem
+        END AS ch
       FROM jsonb_array_elements(COALESCE(s.config->'channels', '[]'::jsonb)) elem
       UNION ALL
       SELECT def AS ch
