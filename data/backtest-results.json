@@ -1,0 +1,745 @@
+﻿{
+  "generatedAt": "2026-12-26T05:22:48.130Z",
+  "ingestRuns": [
+    {
+      "id": "1",
+      "mode": "full",
+      "status": "partial_success",
+      "started_at": "2026-12-26 05:07:27.043229+00",
+      "finished_at": "2026-12-26 05:15:27.907798+00",
+      "items_fetched": 304,
+      "items_inserted": 302,
+      "items_deduped": 2,
+      "chunks_created": 1800,
+      "error_summary": "Feed failed (Microsoft Official Blog): This operation was aborted | Feed failed (Meta Engineering Blog): fetch failed | Feed failed (SemiAnalysis Newsletter): This operation was aborted | Feed failed (Dwarkesh Podcast): This operation was aborted | YouTube channel failed (Dwarkesh Patel): HTTP 503 fetching YouTube feed Dwarkesh Patel | YouTube channel failed (Lex Fridman): HTTP 503 fetching YouTube feed Lex Fridman | HN Algolia failed for TSM: This operation was aborted | HN Algolia failed for OPENAI: This operation was aborted | arXiv failed for NVDA: fetch failed | arXiv failed for MSFT: This operation was aborted | arXiv failed for META: This operation was aborted | arXiv failed for TSM: fetch failed | arXiv failed for OPENAI: fetch failed"
+    },
+    {
+      "id": "2",
+      "mode": "incremental",
+      "status": "partial_success",
+      "started_at": "2026-12-26 05:15:31.289428+00",
+      "finished_at": "2026-12-26 05:20:56.816454+00",
+      "items_fetched": 392,
+      "items_inserted": 114,
+      "items_deduped": 278,
+      "chunks_created": 15791,
+      "error_summary": "Feed failed (NVIDIA Official Blog): This operation was aborted | Feed failed (Meta Engineering Blog): fetch failed | Feed failed (SemiAnalysis Newsletter): This operation was aborted | YouTube channel failed (Lex Fridman): fetch failed | arXiv failed for NVDA: HTTP 429 querying arXiv for NVDA | arXiv failed for OPENAI: This operation was aborted"
+    }
+  ],
+  "bySource": [
+    {
+      "source_type": "arxiv",
+      "credibility_tier": 2,
+      "raw_items": 32,
+      "chunks": 153
+    },
+    {
+      "source_type": "hacker_news",
+      "credibility_tier": 4,
+      "raw_items": 126,
+      "chunks": 357
+    },
+    {
+      "source_type": "podcast",
+      "credibility_tier": 2,
+      "raw_items": 20,
+      "chunks": 14922
+    },
+    {
+      "source_type": "reddit",
+      "credibility_tier": 4,
+      "raw_items": 0,
+      "chunks": 0
+    },
+    {
+      "source_type": "rss",
+      "credibility_tier": 2,
+      "raw_items": 78,
+      "chunks": 1799
+    },
+    {
+      "source_type": "sec_edgar",
+      "credibility_tier": 1,
+      "raw_items": 100,
+      "chunks": 100
+    },
+    {
+      "source_type": "twitter_x",
+      "credibility_tier": 3,
+      "raw_items": 0,
+      "chunks": 0
+    },
+    {
+      "source_type": "youtube",
+      "credibility_tier": 2,
+      "raw_items": 60,
+      "chunks": 260
+    }
+  ],
+  "byCompany": [
+    {
+      "ticker": "NVDA",
+      "is_public": true,
+      "chunks": 2271,
+      "metrics": 74,
+      "people": 7
+    },
+    {
+      "ticker": "MSFT",
+      "is_public": true,
+      "chunks": 2103,
+      "metrics": 63,
+      "people": 5
+    },
+    {
+      "ticker": "META",
+      "is_public": true,
+      "chunks": 3223,
+      "metrics": 56,
+      "people": 4
+    },
+    {
+      "ticker": "GOOGL",
+      "is_public": true,
+      "chunks": 2634,
+      "metrics": 56,
+      "people": 4
+    },
+    {
+      "ticker": "TSM",
+      "is_public": true,
+      "chunks": 2578,
+      "metrics": 56,
+      "people": 0
+    },
+    {
+      "ticker": "OPENAI",
+      "is_public": false,
+      "chunks": 4782,
+      "metrics": 0,
+      "people": 0
+    }
+  ],
+  "weeklyReplay": [
+    {
+      "asOfDate": "2026-12-04",
+      "totalSignals": 11,
+      "singleSourceCount": 8,
+      "crossSourceCount": 3,
+      "multiTypeCount": 3,
+      "tier4OnlyCount": 0,
+      "maxTier4Confidence": null,
+      "avgSingleConfidence": 0.675,
+      "avgCrossConfidence": 0.95,
+      "byType": {
+        "attention_spike": 1,
+        "people_org_change": 6,
+        "management_tone_shift": 3,
+        "sentiment_shift": 1
+      },
+      "signals": [
+        {
+          "ticker": "NVDA",
+          "signalType": "attention_spike",
+          "independentSourceCount": 2,
+          "sourceTypes": [
+            "sec_edgar",
+            "rss"
+          ],
+          "bestCredibilityTier": 1,
+          "confidence": 0.95,
+          "whatHappened": "NVDA 过去 7 天独立事件数达 14 条，较前 30 天周均基线（1.63 条/周）显著上升（8.59x）。"
+        },
+        {
+          "ticker": "NVDA",
+          "signalType": "people_org_change",
+          "independentSourceCount": 3,
+          "sourceTypes": [
+            "sec_edgar",
+            "rss",
+            "podcast"
+          ],
+          "bestCredibilityTier": 1,
+          "confidence": 0.95,
+          "whatHappened": "NVDA 存在 3 条官方高管/董事变动披露并有 6 条外部关联证据印证。"
+        },
+        {
+          "ticker": "NVDA",
+          "signalType": "management_tone_shift",
+          "independentSourceCount": 1,
+          "sourceTypes": [
+            "rss"
+          ],
+          "bestCredibilityTier": 2,
+          "confidence": 0.65,
+          "whatHappened": "NVDA 过去 30 天一手官方与高管口径（+0.34）较前 90 天基线（+0）更趋积极扩张（变化 +0.34）。"
+        },
+        {
+          "ticker": "MSFT",
+          "signalType": "people_org_change",
+          "independentSourceCount": 1,
+          "sourceTypes": [
+            "rss"
+          ],
+          "bestCredibilityTier": 2,
+          "confidence": 0.65,
+          "whatHappened": "MSFT 过去 30 天在公开访谈/博客/社区中出现 1 条涉及关键人才或组织动向的线索。"
+        },
+        {
+          "ticker": "MSFT",
+          "signalType": "management_tone_shift",
+          "independentSourceCount": 1,
+          "sourceTypes": [
+            "rss"
+          ],
+          "bestCredibilityTier": 2,
+          "confidence": 0.65,
+          "whatHappened": "MSFT 过去 30 天一手官方与高管口径（-0.096）较前 90 天基线（+0.139）更趋审慎约束（变化 -0.235）。"
+        },
+        {
+          "ticker": "META",
+          "signalType": "people_org_change",
+          "independentSourceCount": 1,
+          "sourceTypes": [
+            "podcast"
+          ],
+          "bestCredibilityTier": 2,
+          "confidence": 0.65,
+          "whatHappened": "META 过去 30 天在公开访谈/博客/社区中出现 2 条涉及关键人才或组织动向的线索。"
+        },
+        {
+          "ticker": "META",
+          "signalType": "management_tone_shift",
+          "independentSourceCount": 1,
+          "sourceTypes": [
+            "sec_edgar"
+          ],
+          "bestCredibilityTier": 1,
+          "confidence": 0.85,
+          "whatHappened": "META 过去 30 天一手官方与高管口径（-0.333）较前 90 天基线（+0）更趋审慎约束（变化 -0.333）。"
+        },
+        {
+          "ticker": "GOOGL",
+          "signalType": "people_org_change",
+          "independentSourceCount": 3,
+          "sourceTypes": [
+            "sec_edgar",
+            "podcast",
+            "hacker_news"
+          ],
+          "bestCredibilityTier": 1,
+          "confidence": 0.95,
+          "whatHappened": "GOOGL 存在 1 条官方高管/董事变动披露并有 2 条外部关联证据印证。"
+        },
+        {
+          "ticker": "TSM",
+          "signalType": "people_org_change",
+          "independentSourceCount": 1,
+          "sourceTypes": [
+            "podcast"
+          ],
+          "bestCredibilityTier": 2,
+          "confidence": 0.65,
+          "whatHappened": "TSM 过去 30 天在公开访谈/博客/社区中出现 1 条涉及关键人才或组织动向的线索。"
+        },
+        {
+          "ticker": "TSM",
+          "signalType": "sentiment_shift",
+          "independentSourceCount": 1,
+          "sourceTypes": [
+            "arxiv"
+          ],
+          "bestCredibilityTier": 2,
+          "confidence": 0.65,
+          "whatHappened": "TSM 过去 14 天多源舆情情绪均值（-0.333）较前 30 天基线（+0.102）出现负面转冷（变化 -0.435，样本 3 对 6 条）。"
+        },
+        {
+          "ticker": "OPENAI",
+          "signalType": "people_org_change",
+          "independentSourceCount": 1,
+          "sourceTypes": [
+            "podcast"
+          ],
+          "bestCredibilityTier": 2,
+          "confidence": 0.65,
+          "whatHappened": "OPENAI 过去 30 天在公开访谈/博客/社区中出现 5 条涉及关键人才或组织动向的线索。"
+        }
+      ]
+    },
+    {
+      "asOfDate": "2026-12-11",
+      "totalSignals": 11,
+      "singleSourceCount": 6,
+      "crossSourceCount": 5,
+      "multiTypeCount": 4,
+      "tier4OnlyCount": 0,
+      "maxTier4Confidence": null,
+      "avgSingleConfidence": 0.683,
+      "avgCrossConfidence": 0.85,
+      "byType": {
+        "people_org_change": 6,
+        "management_tone_shift": 3,
+        "sentiment_shift": 1,
+        "attention_spike": 1
+      },
+      "signals": [
+        {
+          "ticker": "NVDA",
+          "signalType": "people_org_change",
+          "independentSourceCount": 3,
+          "sourceTypes": [
+            "sec_edgar",
+            "rss",
+            "podcast"
+          ],
+          "bestCredibilityTier": 1,
+          "confidence": 0.95,
+          "whatHappened": "NVDA 存在 3 条官方高管/董事变动披露并有 7 条外部关联证据印证。"
+        },
+        {
+          "ticker": "NVDA",
+          "signalType": "management_tone_shift",
+          "independentSourceCount": 1,
+          "sourceTypes": [
+            "rss"
+          ],
+          "bestCredibilityTier": 2,
+          "confidence": 0.65,
+          "whatHappened": "NVDA 过去 30 天一手官方与高管口径（+0.239）较前 90 天基线（+0）更趋积极扩张（变化 +0.239）。"
+        },
+        {
+          "ticker": "MSFT",
+          "signalType": "people_org_change",
+          "independentSourceCount": 1,
+          "sourceTypes": [
+            "rss"
+          ],
+          "bestCredibilityTier": 2,
+          "confidence": 0.65,
+          "whatHappened": "MSFT 过去 30 天在公开访谈/博客/社区中出现 1 条涉及关键人才或组织动向的线索。"
+        },
+        {
+          "ticker": "MSFT",
+          "signalType": "sentiment_shift",
+          "independentSourceCount": 2,
+          "sourceTypes": [
+            "rss"
+          ],
+          "bestCredibilityTier": 2,
+          "confidence": 0.65,
+          "whatHappened": "MSFT 过去 14 天多源舆情情绪均值（-0.513）较前 30 天基线（+0.477）出现负面转冷（变化 -0.99，样本 3 对 4 条）。"
+        },
+        {
+          "ticker": "MSFT",
+          "signalType": "management_tone_shift",
+          "independentSourceCount": 1,
+          "sourceTypes": [
+            "rss"
+          ],
+          "bestCredibilityTier": 2,
+          "confidence": 0.65,
+          "whatHappened": "MSFT 过去 30 天一手官方与高管口径（-0.2）较前 90 天基线（+0.139）更趋审慎约束（变化 -0.339）。"
+        },
+        {
+          "ticker": "META",
+          "signalType": "people_org_change",
+          "independentSourceCount": 2,
+          "sourceTypes": [
+            "sec_edgar",
+            "podcast"
+          ],
+          "bestCredibilityTier": 1,
+          "confidence": 0.95,
+          "whatHappened": "META 存在 1 条官方高管/董事变动披露并有 2 条外部关联证据印证。"
+        },
+        {
+          "ticker": "META",
+          "signalType": "management_tone_shift",
+          "independentSourceCount": 1,
+          "sourceTypes": [
+            "sec_edgar"
+          ],
+          "bestCredibilityTier": 1,
+          "confidence": 0.85,
+          "whatHappened": "META 过去 30 天一手官方与高管口径（-0.333）较前 90 天基线（+0）更趋审慎约束（变化 -0.333）。"
+        },
+        {
+          "ticker": "GOOGL",
+          "signalType": "people_org_change",
+          "independentSourceCount": 2,
+          "sourceTypes": [
+            "podcast",
+            "hacker_news"
+          ],
+          "bestCredibilityTier": 2,
+          "confidence": 0.75,
+          "whatHappened": "GOOGL 过去 30 天在公开访谈/博客/社区中出现 2 条涉及关键人才或组织动向的线索。"
+        },
+        {
+          "ticker": "TSM",
+          "signalType": "attention_spike",
+          "independentSourceCount": 3,
+          "sourceTypes": [
+            "sec_edgar",
+            "arxiv",
+            "hacker_news"
+          ],
+          "bestCredibilityTier": 1,
+          "confidence": 0.95,
+          "whatHappened": "TSM 过去 7 天独立事件数达 10 条，较前 30 天周均基线（1.63 条/周）显著上升（6.13x）。"
+        },
+        {
+          "ticker": "TSM",
+          "signalType": "people_org_change",
+          "independentSourceCount": 1,
+          "sourceTypes": [
+            "podcast"
+          ],
+          "bestCredibilityTier": 2,
+          "confidence": 0.65,
+          "whatHappened": "TSM 过去 30 天在公开访谈/博客/社区中出现 1 条涉及关键人才或组织动向的线索。"
+        },
+        {
+          "ticker": "OPENAI",
+          "signalType": "people_org_change",
+          "independentSourceCount": 1,
+          "sourceTypes": [
+            "podcast"
+          ],
+          "bestCredibilityTier": 2,
+          "confidence": 0.65,
+          "whatHappened": "OPENAI 过去 30 天在公开访谈/博客/社区中出现 4 条涉及关键人才或组织动向的线索。"
+        }
+      ]
+    },
+    {
+      "asOfDate": "2026-12-18",
+      "totalSignals": 11,
+      "singleSourceCount": 3,
+      "crossSourceCount": 8,
+      "multiTypeCount": 5,
+      "tier4OnlyCount": 0,
+      "maxTier4Confidence": null,
+      "avgSingleConfidence": 0.783,
+      "avgCrossConfidence": 0.763,
+      "byType": {
+        "people_org_change": 4,
+        "management_tone_shift": 2,
+        "attention_spike": 3,
+        "sentiment_shift": 2
+      },
+      "signals": [
+        {
+          "ticker": "NVDA",
+          "signalType": "people_org_change",
+          "independentSourceCount": 4,
+          "sourceTypes": [
+            "sec_edgar",
+            "youtube",
+            "rss",
+            "podcast"
+          ],
+          "bestCredibilityTier": 1,
+          "confidence": 0.95,
+          "whatHappened": "NVDA 存在 3 条官方高管/董事变动披露并有 7 条外部关联证据印证。"
+        },
+        {
+          "ticker": "NVDA",
+          "signalType": "management_tone_shift",
+          "independentSourceCount": 2,
+          "sourceTypes": [
+            "youtube",
+            "rss"
+          ],
+          "bestCredibilityTier": 2,
+          "confidence": 0.75,
+          "whatHappened": "NVDA 过去 30 天一手官方与高管口径（+0.25）较前 90 天基线（+0）更趋积极扩张（变化 +0.25）。"
+        },
+        {
+          "ticker": "MSFT",
+          "signalType": "attention_spike",
+          "independentSourceCount": 2,
+          "sourceTypes": [
+            "youtube",
+            "rss"
+          ],
+          "bestCredibilityTier": 2,
+          "confidence": 0.75,
+          "whatHappened": "MSFT 过去 7 天独立事件数达 6 条，较前 30 天周均基线（1.4 条/周）显著上升（4.29x）。"
+        },
+        {
+          "ticker": "MSFT",
+          "signalType": "sentiment_shift",
+          "independentSourceCount": 2,
+          "sourceTypes": [
+            "rss"
+          ],
+          "bestCredibilityTier": 2,
+          "confidence": 0.65,
+          "whatHappened": "MSFT 过去 14 天多源舆情情绪均值（-0.017）较前 30 天基线（+0.227）出现负面转冷（变化 -0.244，样本 8 对 4 条）。"
+        },
+        {
+          "ticker": "META",
+          "signalType": "people_org_change",
+          "independentSourceCount": 1,
+          "sourceTypes": [
+            "sec_edgar"
+          ],
+          "bestCredibilityTier": 1,
+          "confidence": 0.85,
+          "whatHappened": "META 存在 1 条官方高管/董事变动披露。"
+        },
+        {
+          "ticker": "META",
+          "signalType": "management_tone_shift",
+          "independentSourceCount": 1,
+          "sourceTypes": [
+            "sec_edgar"
+          ],
+          "bestCredibilityTier": 1,
+          "confidence": 0.85,
+          "whatHappened": "META 过去 30 天一手官方与高管口径（-0.5）较前 90 天基线（+0）更趋审慎约束（变化 -0.5）。"
+        },
+        {
+          "ticker": "GOOGL",
+          "signalType": "people_org_change",
+          "independentSourceCount": 2,
+          "sourceTypes": [
+            "youtube",
+            "podcast"
+          ],
+          "bestCredibilityTier": 2,
+          "confidence": 0.75,
+          "whatHappened": "GOOGL 过去 30 天在公开访谈/博客/社区中出现 2 条涉及关键人才或组织动向的线索。"
+        },
+        {
+          "ticker": "TSM",
+          "signalType": "attention_spike",
+          "independentSourceCount": 3,
+          "sourceTypes": [
+            "sec_edgar",
+            "arxiv",
+            "hacker_news"
+          ],
+          "bestCredibilityTier": 1,
+          "confidence": 0.95,
+          "whatHappened": "TSM 过去 7 天独立事件数达 14 条，较前 30 天周均基线（3.5 条/周）显著上升（4x）。"
+        },
+        {
+          "ticker": "OPENAI",
+          "signalType": "attention_spike",
+          "independentSourceCount": 2,
+          "sourceTypes": [
+            "rss"
+          ],
+          "bestCredibilityTier": 2,
+          "confidence": 0.65,
+          "whatHappened": "OPENAI 过去 7 天独立事件数达 17 条，较前 30 天周均基线（1.63 条/周）显著上升（10.43x）。"
+        },
+        {
+          "ticker": "OPENAI",
+          "signalType": "people_org_change",
+          "independentSourceCount": 1,
+          "sourceTypes": [
+            "podcast"
+          ],
+          "bestCredibilityTier": 2,
+          "confidence": 0.65,
+          "whatHappened": "OPENAI 过去 30 天在公开访谈/博客/社区中出现 2 条涉及关键人才或组织动向的线索。"
+        },
+        {
+          "ticker": "OPENAI",
+          "signalType": "sentiment_shift",
+          "independentSourceCount": 3,
+          "sourceTypes": [
+            "rss"
+          ],
+          "bestCredibilityTier": 2,
+          "confidence": 0.65,
+          "whatHappened": "OPENAI 过去 14 天多源舆情情绪均值（-0.063）较前 30 天基线（+0.407）出现负面转冷（变化 -0.47，样本 18 对 7 条）。"
+        }
+      ]
+    },
+    {
+      "asOfDate": "2026-12-25",
+      "totalSignals": 11,
+      "singleSourceCount": 2,
+      "crossSourceCount": 9,
+      "multiTypeCount": 9,
+      "tier4OnlyCount": 0,
+      "maxTier4Confidence": null,
+      "avgSingleConfidence": 0.65,
+      "avgCrossConfidence": 0.828,
+      "byType": {
+        "attention_spike": 4,
+        "people_org_change": 5,
+        "management_tone_shift": 1,
+        "sentiment_shift": 1
+      },
+      "signals": [
+        {
+          "ticker": "NVDA",
+          "signalType": "attention_spike",
+          "independentSourceCount": 3,
+          "sourceTypes": [
+            "arxiv",
+            "youtube",
+            "hacker_news"
+          ],
+          "bestCredibilityTier": 2,
+          "confidence": 0.85,
+          "whatHappened": "NVDA 过去 7 天独立事件数达 22 条，较前 30 天周均基线（7.47 条/周）显著上升（2.95x）。"
+        },
+        {
+          "ticker": "NVDA",
+          "signalType": "people_org_change",
+          "independentSourceCount": 4,
+          "sourceTypes": [
+            "sec_edgar",
+            "youtube",
+            "rss",
+            "podcast"
+          ],
+          "bestCredibilityTier": 1,
+          "confidence": 0.95,
+          "whatHappened": "NVDA 存在 3 条官方高管/董事变动披露并有 7 条外部关联证据印证。"
+        },
+        {
+          "ticker": "NVDA",
+          "signalType": "management_tone_shift",
+          "independentSourceCount": 2,
+          "sourceTypes": [
+            "youtube",
+            "rss"
+          ],
+          "bestCredibilityTier": 2,
+          "confidence": 0.75,
+          "whatHappened": "NVDA 过去 30 天一手官方与高管口径（+0.21）较前 90 天基线（+0）更趋积极扩张（变化 +0.21）。"
+        },
+        {
+          "ticker": "MSFT",
+          "signalType": "attention_spike",
+          "independentSourceCount": 3,
+          "sourceTypes": [
+            "youtube",
+            "podcast",
+            "hacker_news"
+          ],
+          "bestCredibilityTier": 2,
+          "confidence": 0.85,
+          "whatHappened": "MSFT 过去 7 天独立事件数达 28 条，较前 30 天周均基线（2.1 条/周）显著上升（13.33x）。"
+        },
+        {
+          "ticker": "MSFT",
+          "signalType": "people_org_change",
+          "independentSourceCount": 1,
+          "sourceTypes": [
+            "podcast"
+          ],
+          "bestCredibilityTier": 2,
+          "confidence": 0.65,
+          "whatHappened": "MSFT 过去 30 天在公开访谈/博客/社区中出现 1 条涉及关键人才或组织动向的线索。"
+        },
+        {
+          "ticker": "META",
+          "signalType": "attention_spike",
+          "independentSourceCount": 3,
+          "sourceTypes": [
+            "arxiv",
+            "youtube",
+            "podcast"
+          ],
+          "bestCredibilityTier": 2,
+          "confidence": 0.85,
+          "whatHappened": "META 过去 7 天独立事件数达 26 条，较前 30 天周均基线（1.17 条/周）显著上升（22.22x）。"
+        },
+        {
+          "ticker": "META",
+          "signalType": "people_org_change",
+          "independentSourceCount": 3,
+          "sourceTypes": [
+            "sec_edgar",
+            "arxiv",
+            "podcast"
+          ],
+          "bestCredibilityTier": 1,
+          "confidence": 0.95,
+          "whatHappened": "META 存在 1 条官方高管/董事变动披露并有 2 条外部关联证据印证。"
+        },
+        {
+          "ticker": "GOOGL",
+          "signalType": "people_org_change",
+          "independentSourceCount": 2,
+          "sourceTypes": [
+            "podcast",
+            "youtube"
+          ],
+          "bestCredibilityTier": 2,
+          "confidence": 0.75,
+          "whatHappened": "GOOGL 过去 30 天在公开访谈/博客/社区中出现 3 条涉及关键人才或组织动向的线索。"
+        },
+        {
+          "ticker": "TSM",
+          "signalType": "sentiment_shift",
+          "independentSourceCount": 2,
+          "sourceTypes": [
+            "arxiv",
+            "hacker_news"
+          ],
+          "bestCredibilityTier": 2,
+          "confidence": 0.75,
+          "whatHappened": "TSM 过去 14 天多源舆情情绪均值（+0.111）较前 30 天基线（-0.121）出现正向转暖（变化 +0.232，样本 18 对 15 条）。"
+        },
+        {
+          "ticker": "OPENAI",
+          "signalType": "attention_spike",
+          "independentSourceCount": 2,
+          "sourceTypes": [
+            "youtube",
+            "arxiv"
+          ],
+          "bestCredibilityTier": 2,
+          "confidence": 0.75,
+          "whatHappened": "OPENAI 过去 7 天独立事件数达 47 条，较前 30 天周均基线（5.13 条/周）显著上升（9.16x）。"
+        },
+        {
+          "ticker": "OPENAI",
+          "signalType": "people_org_change",
+          "independentSourceCount": 1,
+          "sourceTypes": [
+            "podcast"
+          ],
+          "bestCredibilityTier": 2,
+          "confidence": 0.65,
+          "whatHappened": "OPENAI 过去 30 天在公开访谈/博客/社区中出现 2 条涉及关键人才或组织动向的线索。"
+        }
+      ]
+    }
+  ],
+  "antiLeakageBacktest": {
+    "ticker": "NVDA",
+    "T1": "2026-11-30T23:59:59.999Z",
+    "T2": "2026-12-25T23:59:59.999Z",
+    "latestQtdRevenueAtT1": {
+      "fiscalPeriod": "FY2027-Q2",
+      "periodEnd": "2026-07-26",
+      "filedDate": "2026-08-26",
+      "value": 96221000000
+    },
+    "latestQtdRevenueAtT2": {
+      "fiscalPeriod": "FY2027-Q3",
+      "periodEnd": "2026-10-25",
+      "filedDate": "2026-12-09",
+      "value": 115844000000
+    },
+    "evidenceCountAtT1": 80,
+    "evidenceCountAtT2": 80,
+    "t1LeakedEvidence": 0,
+    "t1LeakedPeople": 0,
+    "t1LeakedSignals": 0,
+    "contextSnapshotT1Retained": 12,
+    "contextSnapshotT1Leaked": 0,
+    "verifierProbeChunkId": 1,
+    "verifierBlockedFutureCitation": true
+  }
+}

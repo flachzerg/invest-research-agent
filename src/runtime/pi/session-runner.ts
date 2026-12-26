@@ -233,7 +233,20 @@ export async function runResearchSession(
     unsubscribe();
   }
 
+  const lastAssistant = [...(session.messages as Array<Record<string, unknown>>)]
+    .reverse()
+    .find((m) => m?.role === "assistant");
   const rawMarkdown = extractAssistantResponseText(session.messages as any);
+  if (lastAssistant?.stopReason === "error" || rawMarkdown.trim().length === 0) {
+    const providerErr =
+      typeof lastAssistant?.errorMessage === "string" && lastAssistant.errorMessage.trim()
+        ? formatLlmError(new Error(lastAssistant.errorMessage), config)
+        : "LLM provider returned an empty response with no report content.";
+    session.dispose();
+    if (!options.modelRuntimeOverride) modelRuntime.dispose();
+    onEvent?.({ type: "error", data: { message: providerErr } });
+    throw new Error(`Research session failed (${model.provider}/${model.id}): ${providerErr}`);
+  }
   let reportId: number | null = null;
   let verification: VerificationSummary | null = null;
   let finalMarkdown = rawMarkdown;

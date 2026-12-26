@@ -6,7 +6,13 @@ import type { ValuationModelResult } from "../tools/valuation.js";
 import { parseReportMarkdown } from "./parser.js";
 
 export interface BlockedSample {
-  category: "uncited_claim" | "invalid_citation" | "unverified_quote" | "numeric_mismatch" | "tier_violation";
+  category:
+    | "empty_report"
+    | "uncited_claim"
+    | "invalid_citation"
+    | "unverified_quote"
+    | "numeric_mismatch"
+    | "tier_violation";
   lineNumber: number;
   excerpt: string;
   reason: string;
@@ -378,16 +384,32 @@ export async function verifyAndFinalizeReport(
     }
   }
 
-  const citationCoverage = totalClaims > 0 ? Number((citedClaims / totalClaims).toFixed(4)) : 1;
+  const isEmptyReport = parsed.bodyMarkdown.trim().length === 0 || parsed.claims.length === 0;
+  if (isEmptyReport) {
+    blockedSamples.push({
+      category: "empty_report",
+      lineNumber: 1,
+      excerpt: "(empty body)",
+      reason: "报告正文为空或缺少任何可核查陈述，无法通过校验",
+    });
+  }
+
+  const citationCoverage = isEmptyReport
+    ? 0
+    : totalClaims > 0
+      ? Number((citedClaims / totalClaims).toFixed(4))
+      : 1;
   const quotePassRate = totalQuotes > 0 ? Number((verifiedQuotes / totalQuotes).toFixed(4)) : 1;
   const numericPassRate = totalNumbers > 0 ? Number((verifiedNumbers / totalNumbers).toFixed(4)) : 1;
 
   const verificationStatus: "passed" | "passed_with_warnings" | "failed" =
-    citationCoverage >= 0.85 && quotePassRate === 1 && numericPassRate >= 0.9 && tierViolations === 0
-      ? "passed"
-      : citationCoverage >= 0.5 && quotePassRate >= 0.5
-        ? "passed_with_warnings"
-        : "failed";
+    isEmptyReport
+      ? "failed"
+      : citationCoverage >= 0.85 && quotePassRate === 1 && numericPassRate >= 0.9 && tierViolations === 0
+        ? "passed"
+        : citationCoverage >= 0.5 && quotePassRate >= 0.5
+          ? "passed_with_warnings"
+          : "failed";
 
   const pct = (v: number) => `${(v * 100).toFixed(1)}%`;
   const auditLines = [

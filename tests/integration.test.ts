@@ -1,12 +1,12 @@
 import os from "node:os";
 import path from "node:path";
+import { Pool } from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { loadConfig } from "../src/config.js";
 import { runIngestion } from "../src/modules/data-engine/ingestion/runner.js";
 import type { SourceAdapter } from "../src/modules/data-engine/ingestion/types.js";
 import { detectSignals } from "../src/modules/data-engine/signals/detector.js";
 import { runMigrations } from "../src/modules/data-engine/storage/migrate.js";
-import { createPool } from "../src/modules/data-engine/storage/pool.js";
 import { getCompanyByTicker, queryFinancialTrends } from "../src/modules/data-engine/storage/queries.js";
 import { runValuationModel } from "../src/modules/tools/valuation.js";
 import { verifyAndFinalizeReport } from "../src/modules/verifier/verifier.js";
@@ -14,21 +14,31 @@ import { createConfiguredModelRuntime } from "../src/runtime/pi/provider.js";
 import { runResearchSession } from "../src/runtime/pi/session-runner.js";
 import { createAssistantMessageEventStream, type AssistantMessage, type Model, type Api } from "@earendil-works/pi-ai";
 
+const SCHEMA = `test_integ_${Date.now()}`;
 const cfg = loadConfig();
-const pool = createPool(cfg.databaseUrl);
 
 describe("PostgreSQL + Pi Headless Runtime Integration", () => {
+  const adminPool = new Pool({ connectionString: cfg.databaseUrl });
+  const pool = new Pool({
+    connectionString: cfg.databaseUrl,
+    options: `-c search_path=${SCHEMA},public`,
+  });
+
   beforeAll(async () => {
+    await adminPool.query(`CREATE SCHEMA IF NOT EXISTS "${SCHEMA}"`);
     await runMigrations(pool);
   });
 
   afterAll(async () => {
     await pool.end();
+    await adminPool.query(`DROP SCHEMA IF EXISTS "${SCHEMA}" CASCADE`);
+    await adminPool.end();
   });
 
   it("idempotently migrates all 14 tables and seeds 6 companies", async () => {
     const tables = await pool.query<{ table_name: string }>(
-      `SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'`,
+      `SELECT table_name FROM information_schema.tables WHERE table_schema = $1`,
+      [SCHEMA],
     );
     const names = new Set(tables.rows.map((r) => r.table_name));
     for (const expected of [
@@ -323,5 +333,18 @@ describe("PostgreSQL + Pi Headless Runtime Integration", () => {
     // Re-verify idempotently
     const reVerified = await verifyAndFinalizeReport(pool, { reportId: sessionRes.reportId! });
     expect(reVerified.quotePassRate).toBe(1);
+
+    // Empty report MUST fail verification (never 0/0 = 100% passed)
+    const emptyRpt = await pool.query<{ id: string }>(
+      `INSERT INTO reports (company_id, as_of_date, model_id, prompt_version, markdown_content, verification_status)
+       VALUES ((SELECT id FROM companies WHERE ticker = 'NVDA'), $1::timestamptz, 'test/empty', 'v2.0', '', 'pending')
+       RETURNING id`,
+      [cutoff.toISOString()],
+    );
+    const emptyVerified = await verifyAndFinalizeReport(pool, { reportId: Number(emptyRpt.rows[0]!.id) });
+    expect(emptyVerified.verificationStatus).toBe("failed");
+    expect(emptyVerified.citationCoverage).toBe(0);
+    expect(emptyVerified.blockedSamples.some((b) => b.category === "empty_report")).toBe(true);
+    await pool.query("DELETE FROM reports WHERE id = $1", [Number(emptyRpt.rows[0]!.id)]);
   });
 });

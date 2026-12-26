@@ -112,19 +112,37 @@ erDiagram
    - `turn_end`: Guides synthesis cleanly once tool-call budget is reached.
    - `agent_before_settle`: In report mode, checks citation coverage and triggers at most 1 bounded self-repair pass before final deterministic verification.
 
-## 4. Anti-Hallucination & Credibility Hierarchy
+## 4. Context Builder, Signal Thresholds & Anti-Hallucination Hierarchy
 
-- **Tier 1**: Official disclosures (SEC filings, IR releases, official company blogs)
-- **Tier 2**: Direct executive / founder / researcher primary statements (interviews, podcasts, podcasts/YouTube transcripts, verified primary accounts)
-- **Tier 3**: Independent reputable tech/financial media & research publications (arXiv, Stratechery, SemiAnalysis)
-- **Tier 4**: Community discussions & unconfirmed leads (Hacker News, Reddit, unverified social rumors)
+### 4.1 Context Builder Ranking, Truncation & Token Control
+- **4-Layer Assembly (`ContextCompiler`)**:
+  1. **System Policy Layer** (`prompts/system-analyst.md` + `prompts/report-structure.md`): Affirmative analyst instructions, citation grammar, and abstention rules.
+  2. **Isolated Memory Layer** (`MemoryService`): Valid-time `semantic_memory` (aliases, key people, filter rules) + pre-cutoff `episodic_memory` (prior theses & tracked signals).
+  3. **Structured Financial & Signal Summary**: SQL-derived QoQ/YoY trends + active pre-cutoff signals.
+  4. **Ranked Evidence Pack** (`rankAndDiversifyEvidence`): Scores candidate chunks by `credibilityWeight(tier) × exp(-ln(2) * ageDays / 45)` with per-publisher diversity cap (`maxPerPublisher = 3`) and strict `MAX_CONTEXT_CHARS = 32,000` budget pruning.
+- **Observability**: Every compilation persists a `context_snapshots` record capturing layer char budgets, retained chunks, and pruned count for inspection in the Bauhaus Web Workbench.
+- **Turn-Safe Windowing (`src/runtime/pi/windowing.ts`)**: `pruneMessagesPreservingToolPairs()` groups `assistant(toolCall)` and matching `toolResult` messages into atomic units so long multi-tool sessions never split tool pairs when pruning history.
 
-**Hard Enforcement**:
+### 4.2 Source Matrix & 4-Type Signal Thresholds
+| Signal Type | Window & Method | Default Threshold | Official / Corroboration Guard |
+| :--- | :--- | :--- | :--- |
+| `attention_spike` | SQL `COUNT(DISTINCT COALESCE(event_cluster_id, content_hash))`: 7d vs prior 30d weekly baseline | `count7d >= 3` and `ratio >= 2.0x` (or `>= 5` when baseline is 0) | Cross-source types boost confidence (`+0.10/type`, max `0.95`); Tier-4-only capped `<= 0.45` |
+| `people_org_change` | Tier 1 `people_timeline` (SEC 8-K Item 5.02, 180d) + external `talent_flow` corroboration (30d) | `>= 1` official disclosure or external talent lead | Linked `raw_items.published_at <= as_of_date` verified; legacy/named 8-K deduplicated per filing |
+| `sentiment_shift` | Negation-aware lexicon polarity across deduplicated article text (≤8,000 chars): 14d vs prior 30d | `recent >= 3`, `baseline >= 2`, `|delta| >= 0.22` | Directional chunk selection strictly within scored body overlap |
+| `management_tone_shift` | Confident vs cautious lexicon score on company-owned primary channels: 30d vs prior 90d | `recent >= 2`, `baseline >= 2`, `|delta| >= 0.20` | Strictly limited to target company's `sec_edgar`, `official_blog`, explicit `official: true` YouTube, or explicit `isOfficialExecutive` Twitter/X |
+
+### 4.3 Credibility Hierarchy & Verifier Enforcement
+- **Tier 1**: Official disclosures (SEC filings, IR releases) — `financial_metrics` UPSERT protects official `us-gaap:*` / `ifrs-full:*` rows from third-party `yahoo-finance:*` fallback overwrites.
+- **Tier 2**: Direct executive / founder / researcher primary statements (official blogs, verified official channels, podcasts, arXiv with `published_at = max(published, updated)`).
+- **Tier 3**: Independent reputable tech/financial research publications (SemiAnalysis, Stratechery, verified public X accounts).
+- **Tier 4**: Community discussions & unconfirmed leads (Hacker News, Reddit).
+
+**Hard Verification Enforcement**:
 - Every factual statement requires `[ev:<chunk_id>]`, `[fin:<metric_id>]`, or `[val:<case>]`.
 - Any direct quote is checked verbatim against `evidence_chunks.quote_text` (guaranteed to satisfy `raw_items.body_text.slice(char_start, char_end) === quote_text`).
 - Financial figures and valuation scenarios are verified within 0.5% tolerance against SQL `financial_metrics` and `tool_traces` (`run_valuation_model`).
 - Claims labeled `[事实-官方披露]` supported solely by Tier-4 chunks are automatically downgraded to `[未证实线索-仅社区来源]`.
-- Tier-4-only signals are capped at `confidence <= 0.45`.
+- Tier-4-only signals are hard-clamped to `confidence <= 0.45` regardless of semantic policy overrides.
 
 ## 5. Adding a New Data Source Adapter
 
