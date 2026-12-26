@@ -27,6 +27,8 @@ export interface ParsedArxivPaper {
   paperId: string;
   title: string;
   authors: string[];
+  firstPublishedAt: string;
+  updatedAt: string | null;
   publishedAt: string;
   url: string;
   summary: string;
@@ -59,12 +61,24 @@ export function parseArxivAtomXml(xml: string): ParsedArxivPaper[] {
       .map((c) => (typeof c === "object" && c !== null ? String((c as Record<string, unknown>)["@_term"] ?? "") : ""))
       .filter(Boolean);
 
-    const pubRaw = textOf(entry.published) || textOf(entry.updated);
-    const pubDate = pubRaw ? new Date(pubRaw) : new Date();
-    const publishedAt = Number.isNaN(pubDate.getTime()) ? new Date().toISOString() : pubDate.toISOString();
+    const pubRaw = textOf(entry.published);
+    const updRaw = textOf(entry.updated);
+    const pubDate = pubRaw ? new Date(pubRaw) : null;
+    const updDate = updRaw ? new Date(updRaw) : null;
+    const validPub = pubDate && !Number.isNaN(pubDate.getTime()) ? pubDate : null;
+    const validUpd = updDate && !Number.isNaN(updDate.getTime()) ? updDate : null;
+    const firstPublishedAt = (validPub ?? validUpd ?? new Date()).toISOString();
+    const updatedAt = validUpd ? validUpd.toISOString() : null;
+    // arXiv Atom XML serves the latest revision's abstract; use the later of published/updated as
+    // effective content availability timestamp to prevent revised v2+ text from leaking before its release.
+    const effectiveDate =
+      validUpd && (!validPub || validUpd.getTime() > validPub.getTime())
+        ? validUpd
+        : (validPub ?? new Date());
+    const publishedAt = effectiveDate.toISOString();
     const url = rawId.startsWith("http") ? rawId : `https://arxiv.org/abs/${paperId}`;
 
-    papers.push({ paperId, title, authors, publishedAt, url, summary, categories });
+    papers.push({ paperId, title, authors, firstPublishedAt, updatedAt, publishedAt, url, summary, categories });
   }
 
   return papers;
@@ -140,6 +154,8 @@ export class ArxivAdapter implements SourceAdapter {
               paperId: paper.paperId,
               authorCount: paper.authors.length,
               categories: paper.categories,
+              firstPublishedAt: paper.firstPublishedAt,
+              versionUpdatedAt: paper.updatedAt,
             },
           });
         }

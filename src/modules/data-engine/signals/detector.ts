@@ -101,8 +101,55 @@ export function computeSignalConfidence(
   tier4MaxConfidence = 0.45,
 ): number {
   const baseByTier: Record<1 | 2 | 3 | 4, number> = { 1: 0.85, 2: 0.65, 3: 0.55, 4: 0.35 };
+  const clampedTier4Cap = Math.min(0.45, Math.max(0, Number.isFinite(tier4MaxConfidence) ? tier4MaxConfidence : 0.45));
   const raw = Math.min(0.95, baseByTier[bestCredibilityTier] + Math.max(0, distinctSourceTypesCount - 1) * 0.1);
-  return Number((bestCredibilityTier === 4 ? Math.min(raw, tier4MaxConfidence) : raw).toFixed(3));
+  return Number((bestCredibilityTier === 4 ? Math.min(raw, clampedTier4Cap) : raw).toFixed(3));
+}
+
+function buildArticleScoringText(title: string, bodyText: string): string {
+  const cleanTitle = title.trim();
+  const cleanBody = bodyText.trim();
+  if (!cleanBody) return cleanTitle;
+  // Avoid double-counting title when body_text begins with the exact title (e.g. YouTube & arXiv adapters)
+  const combined =
+    cleanTitle && cleanBody.toLowerCase().startsWith(cleanTitle.toLowerCase())
+      ? cleanBody
+      : `${cleanTitle}\n${cleanBody}`;
+  return combined.slice(0, 8000);
+}
+
+async function selectBestContributingChunks(
+  pool: Pool,
+  companyId: number,
+  rawItemIds: number[],
+  scorer: (text: string) => number,
+): Promise<Map<number, { chunkId: number; locationRef: string }>> {
+  const result = new Map<number, { chunkId: number; locationRef: string }>();
+  if (rawItemIds.length === 0) return result;
+  const rows = await pool.query<{
+    raw_item_id: string;
+    chunk_id: string;
+    location_ref: string;
+    quote_text: string;
+  }>(
+    `SELECT ec.raw_item_id, ec.id AS chunk_id, ec.location_ref, ec.quote_text
+     FROM evidence_chunks ec
+     WHERE ec.company_id = $1 AND ec.raw_item_id = ANY($2::bigint[])
+     ORDER BY ec.raw_item_id ASC, ec.id ASC`,
+    [companyId, rawItemIds],
+  );
+
+  const bestScoreByRaw = new Map<number, number>();
+  for (const r of rows.rows) {
+    const rid = Number(r.raw_item_id);
+    const mag = Math.abs(scorer(r.quote_text));
+    const prev = bestScoreByRaw.get(rid);
+    if (prev === undefined || mag > prev) {
+      bestScoreByRaw.set(rid, mag);
+      result.set(rid, { chunkId: Number(r.chunk_id), locationRef: r.location_ref });
+    }
+  }
+  return result;
 }
 
 function filterRefsBeforeCutoff(refs: SignalEvidenceRef[], asOfDate: Date): SignalEvidenceRef[] {
@@ -223,13 +270,14 @@ export async function detectSignals(pool: Pool, options: SignalDetectionOptions)
   const rumorPolicy = semanticRules.find(
     (r) => r.scope === "filter_rules" && r.memoryKey === "community_rumor_policy",
   );
-  const tier4MaxConfidence =
+  const rawCap =
     rumorPolicy &&
     typeof rumorPolicy.memoryValue === "object" &&
     rumorPolicy.memoryValue !== null &&
     typeof (rumorPolicy.memoryValue as Record<string, unknown>).tier4_max_confidence === "number"
       ? Number((rumorPolicy.memoryValue as Record<string, unknown>).tier4_max_confidence)
       : 0.45;
+  const tier4MaxConfidence = Math.min(0.45, Math.max(0, Number.isFinite(rawCap) ? rawCap : 0.45));
 
   const emitted: SignalRow[] = [];
 
@@ -325,6 +373,7 @@ export async function detectSignals(pool: Pool, options: SignalDetectionOptions)
   const officialPeople = await pool.query<{
     id: string;
     disclosed_at: string;
+    raw_published_at: string | null;
     evidence_tier: number;
     raw_item_id: string | null;
     chunk_id: string | null;
@@ -335,14 +384,18 @@ export async function detectSignals(pool: Pool, options: SignalDetectionOptions)
     source_type: string | null;
     publisher_group: string | null;
   }>(
-    `SELECT pt.id, pt.disclosed_at::text AS disclosed_at, pt.evidence_tier, pt.raw_item_id, pt.chunk_id,
+    `SELECT pt.id, pt.disclosed_at::text AS disclosed_at, r.published_at::text AS raw_published_at,
+            pt.evidence_tier, pt.raw_item_id, pt.chunk_id,
             pt.source_url, ec.location_ref, s.id AS source_id, s.name AS source_name, s.source_type, s.publisher_group
      FROM people_timeline pt
      LEFT JOIN evidence_chunks ec ON ec.id = pt.chunk_id
      LEFT JOIN raw_items r ON r.id = pt.raw_item_id
      LEFT JOIN sources s ON s.id = r.source_id
-     WHERE pt.company_id = $1 AND pt.disclosed_at <= $2::timestamptz AND pt.disclosed_at > ($2::timestamptz - INTERVAL '180 days')
-     ORDER BY pt.disclosed_at DESC, pt.evidence_tier ASC
+     WHERE pt.company_id = $1
+       AND pt.disclosed_at <= $2::timestamptz
+       AND pt.disclosed_at > ($2::timestamptz - INTERVAL '180 days')
+       AND (r.id IS NULL OR r.published_at <= $2::timestamptz)
+     ORDER BY pt.disclosed_at DESC, pt.evidence_tier ASC, pt.id DESC
      LIMIT 10`,
     [company.id, asOfIso],
   );
@@ -389,6 +442,12 @@ export async function detectSignals(pool: Pool, options: SignalDetectionOptions)
       const st = p.source_type ?? "sec_edgar";
       stSet.add(st);
       indep.add(`${st}:${p.publisher_group ?? p.source_id ?? "sec_gov"}`);
+      const disclosedMs = Date.parse(p.disclosed_at);
+      const rawPubMs = p.raw_published_at ? Date.parse(p.raw_published_at) : Number.NaN;
+      const effectiveRefPublishedAt =
+        Number.isFinite(rawPubMs) && (!Number.isFinite(disclosedMs) || rawPubMs >= disclosedMs)
+          ? new Date(rawPubMs).toISOString()
+          : new Date(p.disclosed_at).toISOString();
       refs.push({
         chunkId: p.chunk_id ? Number(p.chunk_id) : undefined,
         rawItemId: p.raw_item_id ? Number(p.raw_item_id) : undefined,
@@ -397,7 +456,7 @@ export async function detectSignals(pool: Pool, options: SignalDetectionOptions)
         credibilityTier: t,
         url: p.source_url ?? "https://data.sec.gov",
         locationRef: p.location_ref ?? `people_timeline:${p.id}`,
-        publishedAt: new Date(p.disclosed_at).toISOString(),
+        publishedAt: effectiveRefPublishedAt,
       });
     }
     for (const c of secondaryPeople.rows) {
@@ -476,7 +535,7 @@ export async function detectSignals(pool: Pool, options: SignalDetectionOptions)
     );
   }
 
-  // 3. sentiment_shift (14d recent vs prior 30d baseline polarity across all sources)
+  // 3. sentiment_shift (14d recent vs prior 30d baseline polarity scored across full article text)
   const sentimentRows = await pool.query<{
     window_bucket: "recent" | "baseline";
     chunk_id: string;
@@ -490,7 +549,7 @@ export async function detectSignals(pool: Pool, options: SignalDetectionOptions)
     location_ref: string;
     published_at: string;
     title: string;
-    quote_text: string;
+    body_text: string;
   }>(
     `WITH dedup AS (
        SELECT DISTINCT ON (r.id)
@@ -500,7 +559,7 @@ export async function detectSignals(pool: Pool, options: SignalDetectionOptions)
          END AS window_bucket,
          ec.id AS chunk_id, r.id AS raw_item_id, s.id AS source_id, s.name AS source_name,
          s.source_type, s.publisher_group, s.credibility_tier, r.url, ec.location_ref,
-         r.published_at::text AS published_at, r.published_at AS pub_ts, r.title, ec.quote_text
+         r.published_at::text AS published_at, r.published_at AS pub_ts, r.title, r.body_text
        FROM evidence_chunks ec
        JOIN raw_items r ON r.id = ec.raw_item_id
        JOIN sources s ON s.id = r.source_id
@@ -511,14 +570,14 @@ export async function detectSignals(pool: Pool, options: SignalDetectionOptions)
      ),
      ranked AS (
        SELECT *,
-         ROW_NUMBER() OVER (PARTITION BY window_bucket ORDER BY credibility_tier ASC, pub_ts DESC) AS rn
+         ROW_NUMBER() OVER (PARTITION BY window_bucket ORDER BY credibility_tier ASC, pub_ts DESC, raw_item_id DESC) AS rn
        FROM dedup
      )
      SELECT window_bucket, chunk_id, raw_item_id, source_id, source_name, source_type,
-            publisher_group, credibility_tier, url, location_ref, published_at, title, quote_text
+            publisher_group, credibility_tier, url, location_ref, published_at, title, body_text
      FROM ranked
      WHERE rn <= 40
-     ORDER BY window_bucket, credibility_tier ASC, pub_ts DESC`,
+     ORDER BY window_bucket, credibility_tier ASC, pub_ts DESC, raw_item_id DESC`,
     [company.id, asOfIso],
   );
 
@@ -526,14 +585,22 @@ export async function detectSignals(pool: Pool, options: SignalDetectionOptions)
   const baseSent = sentimentRows.rows.filter((r) => r.window_bucket === "baseline");
   if (recentSent.length >= 3 && baseSent.length >= 2) {
     const avg = (items: typeof recentSent) =>
-      items.reduce((sum, item) => sum + computeLexiconSentimentScore(`${item.title} ${item.quote_text}`), 0) /
-      items.length;
+      items.reduce(
+        (sum, item) => sum + computeLexiconSentimentScore(buildArticleScoringText(item.title, item.body_text)),
+        0,
+      ) / items.length;
     const recentScore = Number(avg(recentSent).toFixed(3));
     const baselineScore = Number(avg(baseSent).toFixed(3));
     const delta = Number((recentScore - baselineScore).toFixed(3));
 
     if (Math.abs(delta) >= sentimentDeltaThreshold) {
       const topRecent = recentSent.slice(0, 10);
+      const bestChunks = await selectBestContributingChunks(
+        pool,
+        company.id,
+        topRecent.map((r) => Number(r.raw_item_id)),
+        computeLexiconSentimentScore,
+      );
       const bestTier = Math.min(...topRecent.map((r) => r.credibility_tier)) as 1 | 2 | 3 | 4;
       const sourceTypes = Array.from(new Set(topRecent.map((r) => r.source_type)));
       const indep = new Set(topRecent.map((r) => `${r.source_type}:${r.publisher_group ?? r.source_id}`));
@@ -558,23 +625,27 @@ export async function detectSignals(pool: Pool, options: SignalDetectionOptions)
             bestTier === 4
               ? `当前样本主要来自 Tier 4 社区讨论（置信度上限 ${tier4MaxConfidence}），易受短期情绪放大影响，需官方证据印证。`
               : "词典极性统计可能受单一争议事件或标题措辞影响，需结合全文上下文复核。",
-          evidenceRefs: topRecent.map((r) => ({
-            chunkId: Number(r.chunk_id),
-            rawItemId: Number(r.raw_item_id),
-            sourceName: r.source_name,
-            sourceType: r.source_type,
-            credibilityTier: r.credibility_tier as 1 | 2 | 3 | 4,
-            url: r.url,
-            locationRef: r.location_ref,
-            publishedAt: new Date(r.published_at).toISOString(),
-          })),
+          evidenceRefs: topRecent.map((r) => {
+            const rid = Number(r.raw_item_id);
+            const chosen = bestChunks.get(rid);
+            return {
+              chunkId: chosen?.chunkId ?? Number(r.chunk_id),
+              rawItemId: rid,
+              sourceName: r.source_name,
+              sourceType: r.source_type,
+              credibilityTier: r.credibility_tier as 1 | 2 | 3 | 4,
+              url: r.url,
+              locationRef: chosen?.locationRef ?? r.location_ref,
+              publishedAt: new Date(r.published_at).toISOString(),
+            };
+          }),
           metadata: { recentScore, baselineScore, delta, recentCount: recentSent.length, baselineCount: baseSent.length },
         }),
       );
     }
   }
 
-  // 4. management_tone_shift (Tier 1 & Tier 2 primary official/executive sources: 30d vs prior 90d baseline)
+  // 4. management_tone_shift (Strictly official company/executive channels: SEC EDGAR, official_blog, official YouTube, verified executive X)
   const toneRows = await pool.query<{
     window_bucket: "recent" | "baseline";
     chunk_id: string;
@@ -588,7 +659,7 @@ export async function detectSignals(pool: Pool, options: SignalDetectionOptions)
     location_ref: string;
     published_at: string;
     title: string;
-    quote_text: string;
+    body_text: string;
   }>(
     `WITH dedup AS (
        SELECT DISTINCT ON (r.id)
@@ -598,26 +669,31 @@ export async function detectSignals(pool: Pool, options: SignalDetectionOptions)
          END AS window_bucket,
          ec.id AS chunk_id, r.id AS raw_item_id, s.id AS source_id, s.name AS source_name,
          s.source_type, s.publisher_group, s.credibility_tier, r.url, ec.location_ref,
-         r.published_at::text AS published_at, r.published_at AS pub_ts, r.title, ec.quote_text
+         r.published_at::text AS published_at, r.published_at AS pub_ts, r.title, r.body_text
        FROM evidence_chunks ec
        JOIN raw_items r ON r.id = ec.raw_item_id
        JOIN sources s ON s.id = r.source_id
        WHERE ec.company_id = $1
-         AND s.credibility_tier <= 2
+         AND (
+           s.source_type = 'sec_edgar'
+           OR (s.source_type = 'rss' AND COALESCE(s.config->>'kind', '') = 'official_blog')
+           OR (s.source_type = 'youtube' AND COALESCE(r.metadata->>'isOfficialChannel', 'false') = 'true')
+           OR (s.source_type = 'twitter_x' AND COALESCE(r.metadata->>'isOfficialExecutive', 'false') = 'true')
+         )
          AND r.published_at <= $2::timestamptz
          AND r.published_at > ($2::timestamptz - INTERVAL '120 days')
        ORDER BY r.id, s.credibility_tier ASC, ec.id ASC
      ),
      ranked AS (
        SELECT *,
-         ROW_NUMBER() OVER (PARTITION BY window_bucket ORDER BY credibility_tier ASC, pub_ts DESC) AS rn
+         ROW_NUMBER() OVER (PARTITION BY window_bucket ORDER BY credibility_tier ASC, pub_ts DESC, raw_item_id DESC) AS rn
        FROM dedup
      )
      SELECT window_bucket, chunk_id, raw_item_id, source_id, source_name, source_type,
-            publisher_group, credibility_tier, url, location_ref, published_at, title, quote_text
+            publisher_group, credibility_tier, url, location_ref, published_at, title, body_text
      FROM ranked
      WHERE rn <= 30
-     ORDER BY window_bucket, credibility_tier ASC, pub_ts DESC`,
+     ORDER BY window_bucket, credibility_tier ASC, pub_ts DESC, raw_item_id DESC`,
     [company.id, asOfIso],
   );
 
@@ -625,14 +701,22 @@ export async function detectSignals(pool: Pool, options: SignalDetectionOptions)
   const baseTone = toneRows.rows.filter((r) => r.window_bucket === "baseline");
   if (recentTone.length >= 2 && baseTone.length >= 2) {
     const avgTone = (items: typeof recentTone) =>
-      items.reduce((sum, item) => sum + computeManagementToneScore(`${item.title} ${item.quote_text}`), 0) /
-      items.length;
+      items.reduce(
+        (sum, item) => sum + computeManagementToneScore(buildArticleScoringText(item.title, item.body_text)),
+        0,
+      ) / items.length;
     const recentScore = Number(avgTone(recentTone).toFixed(3));
     const baselineScore = Number(avgTone(baseTone).toFixed(3));
     const delta = Number((recentScore - baselineScore).toFixed(3));
 
     if (Math.abs(delta) >= toneDeltaThreshold) {
       const topRecent = recentTone.slice(0, 8);
+      const bestChunks = await selectBestContributingChunks(
+        pool,
+        company.id,
+        topRecent.map((r) => Number(r.raw_item_id)),
+        computeManagementToneScore,
+      );
       const bestTier = Math.min(...topRecent.map((r) => r.credibility_tier)) as 1 | 2 | 3 | 4;
       const sourceTypes = Array.from(new Set(topRecent.map((r) => r.source_type)));
       const indep = new Set(topRecent.map((r) => `${r.source_type}:${r.publisher_group ?? r.source_id}`));
@@ -651,19 +735,23 @@ export async function detectSignals(pool: Pool, options: SignalDetectionOptions)
           sourceTypes,
           bestCredibilityTier: bestTier,
           confidence: computeSignalConfidence(bestTier, sourceTypes.length, tier4MaxConfidence),
-          whatHappened: `${company.ticker} 过去 30 天 Tier 1–2 一手官方与高管口径（${recentScore >= 0 ? "+" : ""}${recentScore}）较前 90 天基线（${baselineScore >= 0 ? "+" : ""}${baselineScore}）${toneLabel}（变化 ${delta >= 0 ? "+" : ""}${delta}）。`,
+          whatHappened: `${company.ticker} 过去 30 天一手官方与高管口径（${recentScore >= 0 ? "+" : ""}${recentScore}）较前 90 天基线（${baselineScore >= 0 ? "+" : ""}${baselineScore}）${toneLabel}（变化 ${delta >= 0 ? "+" : ""}${delta}）。`,
           whyFollowUp: "管理层与一手官方口径的边际变化常反映供给瓶颈、资本开支节奏或需求景气度的内部判断。",
           counterEvidence: "需结合同期产品发布节奏或财报季节性因素，区分常规风险披露措辞与真实指引调整。",
-          evidenceRefs: topRecent.map((r) => ({
-            chunkId: Number(r.chunk_id),
-            rawItemId: Number(r.raw_item_id),
-            sourceName: r.source_name,
-            sourceType: r.source_type,
-            credibilityTier: r.credibility_tier as 1 | 2 | 3 | 4,
-            url: r.url,
-            locationRef: r.location_ref,
-            publishedAt: new Date(r.published_at).toISOString(),
-          })),
+          evidenceRefs: topRecent.map((r) => {
+            const rid = Number(r.raw_item_id);
+            const chosen = bestChunks.get(rid);
+            return {
+              chunkId: chosen?.chunkId ?? Number(r.chunk_id),
+              rawItemId: rid,
+              sourceName: r.source_name,
+              sourceType: r.source_type,
+              credibilityTier: r.credibility_tier as 1 | 2 | 3 | 4,
+              url: r.url,
+              locationRef: chosen?.locationRef ?? r.location_ref,
+              publishedAt: new Date(r.published_at).toISOString(),
+            };
+          }),
           metadata: { recentScore, baselineScore, delta, recentCount: recentTone.length, baselineCount: baseTone.length },
         }),
       );

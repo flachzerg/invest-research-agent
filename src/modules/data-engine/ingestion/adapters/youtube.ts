@@ -15,10 +15,17 @@ interface YouTubeChannelConfig {
   name: string;
   channelId: string;
   tickers?: string[];
+  official?: boolean;
+}
+
+export interface YouTubeTranscriptRecord {
+  text: string;
+  availableAt?: string;
 }
 
 interface YouTubeTranscriptSnapshot {
-  transcripts?: Record<string, string>;
+  capturedAt?: string;
+  transcripts?: Record<string, string | YouTubeTranscriptRecord>;
 }
 
 function asArray<T>(val: T | T[] | undefined | null): T[] {
@@ -85,14 +92,40 @@ export function parseYouTubeAtomXml(xml: string): ParsedYouTubeVideo[] {
   return videos;
 }
 
-async function loadTranscriptSnapshot(snapshotPath: string): Promise<Record<string, string>> {
-  if (!existsSync(snapshotPath)) return {};
+async function loadTranscriptSnapshot(snapshotPath: string): Promise<{
+  capturedAt: string | null;
+  transcripts: Record<string, YouTubeTranscriptRecord>;
+  error: string | null;
+}> {
+  if (!existsSync(snapshotPath)) return { capturedAt: null, transcripts: {}, error: null };
   try {
     const raw = await readFile(snapshotPath, "utf-8");
     const parsed = JSON.parse(raw) as YouTubeTranscriptSnapshot;
-    return parsed.transcripts && typeof parsed.transcripts === "object" ? parsed.transcripts : {};
-  } catch {
-    return {};
+    const capturedAt =
+      parsed.capturedAt && !Number.isNaN(Date.parse(parsed.capturedAt))
+        ? new Date(parsed.capturedAt).toISOString()
+        : null;
+    const out: Record<string, YouTubeTranscriptRecord> = {};
+    if (parsed.transcripts && typeof parsed.transcripts === "object") {
+      for (const [vid, val] of Object.entries(parsed.transcripts)) {
+        if (typeof val === "string") {
+          out[vid] = { text: val, availableAt: capturedAt ?? undefined };
+        } else if (val && typeof val === "object" && typeof val.text === "string") {
+          const avail =
+            val.availableAt && !Number.isNaN(Date.parse(val.availableAt))
+              ? new Date(val.availableAt).toISOString()
+              : (capturedAt ?? undefined);
+          out[vid] = { text: val.text, availableAt: avail };
+        }
+      }
+    }
+    return { capturedAt, transcripts: out, error: null };
+  } catch (err) {
+    return {
+      capturedAt: null,
+      transcripts: {},
+      error: `YouTube transcript snapshot parse failed (${snapshotPath}): ${err instanceof Error ? err.message : String(err)}`,
+    };
   }
 }
 
@@ -118,15 +151,18 @@ export class YouTubeAdapter implements SourceAdapter {
     const channels = Array.isArray(source.config.channels)
       ? (source.config.channels as YouTubeChannelConfig[])
       : [];
-    const transcripts = await loadTranscriptSnapshot(this.transcriptSnapshotPath);
+    const loadedSnap = await loadTranscriptSnapshot(this.transcriptSnapshotPath);
+    const transcripts = loadedSnap.transcripts;
 
     const rawItems: NormalizedRawItem[] = [];
     const errors: string[] = [];
+    if (loadedSnap.error) errors.push(loadedSnap.error);
 
     for (const ch of channels) {
       if (!ch.channelId) continue;
       const chTickers = (ch.tickers ?? []).map((t) => t.toUpperCase());
       if (chTickers.length > 0 && !chTickers.some((t) => targetTickers.has(t))) continue;
+      const isOfficialChannel = typeof ch.official === "boolean" ? ch.official : chTickers.length === 1;
 
       const feedUrl = `${source.url}?channel_id=${encodeURIComponent(ch.channelId)}`;
       try {
@@ -140,8 +176,22 @@ export class YouTubeAdapter implements SourceAdapter {
         const videos = parseYouTubeAtomXml(xml).slice(0, 12);
 
         for (const v of videos) {
-          if (ctx.since && new Date(v.publishedAt) < ctx.since) continue;
-          const transcript = transcripts[v.videoId]?.trim() ?? "";
+          const transcriptRec = transcripts[v.videoId];
+          const transcript = transcriptRec?.text?.trim() ?? "";
+          // Prevent backdating post-published transcripts onto the video's original upload timestamp:
+          // when a transcript is attached, effective availability is max(video.publishedAt, transcriptAvailableAt).
+          const transcriptAvailableAt = transcript
+            ? (transcriptRec?.availableAt ?? new Date().toISOString())
+            : null;
+          const videoPubMs = Date.parse(v.publishedAt);
+          const availMs = transcriptAvailableAt ? Date.parse(transcriptAvailableAt) : Number.NaN;
+          const effectivePublishedAt =
+            Number.isFinite(availMs) && (!Number.isFinite(videoPubMs) || availMs > videoPubMs)
+              ? new Date(availMs).toISOString()
+              : v.publishedAt;
+
+          if (ctx.since && new Date(effectivePublishedAt) < ctx.since) continue;
+
           const bodyParts = [
             v.title,
             v.description,
@@ -158,12 +208,19 @@ export class YouTubeAdapter implements SourceAdapter {
             eventClusterId: `yt:${v.videoId}`,
             title: v.title,
             author: v.author || ch.name,
-            publishedAt: v.publishedAt,
+            publishedAt: effectivePublishedAt,
             url: v.url,
             bodyText,
             locatorPrefix: `yt:${v.videoId}`,
             companyTickersHint: chTickers,
-            metadata: { channelName: ch.name, channelId: ch.channelId, hasTranscript: Boolean(transcript) },
+            metadata: {
+              channelName: ch.name,
+              channelId: ch.channelId,
+              isOfficialChannel,
+              hasTranscript: Boolean(transcript),
+              videoPublishedAt: v.publishedAt,
+              transcriptAvailableAt,
+            },
           });
         }
       } catch (err) {

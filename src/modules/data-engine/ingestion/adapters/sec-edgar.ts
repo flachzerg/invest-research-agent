@@ -236,12 +236,18 @@ export class SecEdgarAdapter implements SourceAdapter {
     private readonly snapshotPath = path.resolve(process.cwd(), "data", "snapshots", "sec-edgar.json"),
   ) {}
 
-  private async loadSnapshot(): Promise<SecSnapshotFile | null> {
-    if (!existsSync(this.snapshotPath)) return null;
+  private async loadSnapshot(): Promise<{ snapshot: SecSnapshotFile | null; error: string | null }> {
+    if (!existsSync(this.snapshotPath)) return { snapshot: null, error: null };
     try {
-      return JSON.parse(await readFile(this.snapshotPath, "utf-8")) as SecSnapshotFile;
-    } catch {
-      return null;
+      return {
+        snapshot: JSON.parse(await readFile(this.snapshotPath, "utf-8")) as SecSnapshotFile,
+        error: null,
+      };
+    } catch (err) {
+      return {
+        snapshot: null,
+        error: `SEC snapshot parse failed (${this.snapshotPath}): ${err instanceof Error ? err.message : String(err)}`,
+      };
     }
   }
 
@@ -254,7 +260,9 @@ export class SecEdgarAdapter implements SourceAdapter {
     const peopleEvents: NormalizedPeopleEvent[] = [];
     const errors: string[] = [];
     const headers = { "User-Agent": ctx.secUserAgent, Accept: "application/json" };
-    const snapshot = await this.loadSnapshot();
+    const loadedSnap = await this.loadSnapshot();
+    const snapshot = loadedSnap.snapshot;
+    if (loadedSnap.error) errors.push(loadedSnap.error);
     const seenMetricKeys = new Set<string>();
     const seenRawHashes = new Set<string>();
 
@@ -324,7 +332,8 @@ export class SecEdgarAdapter implements SourceAdapter {
           ]
             .filter(Boolean)
             .join("\n\n");
-          const contentHash = computeContentHash("sec_edgar", `${company.ticker}:${accn}`, bodyText);
+          // Deterministic canonical SEC filing identity: (ticker, accessionNo) ensures live <-> snapshot idempotency.
+          const contentHash = computeContentHash("sec_edgar", `${company.ticker}:${accn}`, `${company.ticker}:${accn}`);
           seenRawHashes.add(contentHash);
 
           rawItems.push({
@@ -346,7 +355,7 @@ export class SecEdgarAdapter implements SourceAdapter {
           if ((form === "8-K" || form === "8-K/A") && /\b5\.02\b/.test(itemsRaw)) {
             peopleEvents.push({
               companyTicker: company.ticker,
-              personName: `SEC 8-K Item 5.02 Officer/Director Disclosure (${filed})`,
+              personName: `${company.ticker} Form 8-K Item 5.02 Disclosure (${filed})`,
               role: "Executive / Director",
               changeType: "executive_disclosure_8k_502",
               eventDate: filed,
@@ -361,9 +370,11 @@ export class SecEdgarAdapter implements SourceAdapter {
         }
         liveSubmissionsOk = true;
       } catch (err) {
-        const hasSnapFilings = (snapshot?.filings ?? []).some(
-          (f) => f.ticker.toUpperCase() === company.ticker,
-        );
+        const hasSnapFilings = (snapshot?.filings ?? []).some((f) => {
+          if (f.ticker.toUpperCase() !== company.ticker) return false;
+          const d = f.acceptedAt ?? `${f.filedDate}T23:59:59.000Z`;
+          return !ctx.since || new Date(d) >= ctx.since;
+        });
         if (!hasSnapFilings) {
           errors.push(`SEC submissions failed for ${company.ticker}: ${err instanceof Error ? err.message : String(err)}`);
         }
@@ -382,9 +393,11 @@ export class SecEdgarAdapter implements SourceAdapter {
         }
         liveFactsOk = true;
       } catch (err) {
-        const hasSnapMetrics = (snapshot?.metrics ?? []).some(
-          (m) => m.companyTicker.toUpperCase() === company.ticker,
-        );
+        const hasSnapMetrics = (snapshot?.metrics ?? []).some((m) => {
+          if (m.companyTicker.toUpperCase() !== company.ticker) return false;
+          const d = m.disclosedAt || m.acceptedAt || `${m.filedDate}T23:59:59.000Z`;
+          return !ctx.since || new Date(d) >= ctx.since;
+        });
         if (!hasSnapMetrics) {
           errors.push(`SEC companyfacts failed for ${company.ticker}: ${err instanceof Error ? err.message : String(err)}`);
         }
@@ -410,7 +423,7 @@ export class SecEdgarAdapter implements SourceAdapter {
               ]
                 .filter(Boolean)
                 .join("\n\n");
-            const contentHash = computeContentHash("sec_edgar", `${company.ticker}:${f.accessionNo}`, bodyText);
+            const contentHash = computeContentHash("sec_edgar", `${company.ticker}:${f.accessionNo}`, `${company.ticker}:${f.accessionNo}`);
             filingHashByAccn.set(f.accessionNo, contentHash);
             if (f.url) filingHashByUrl.set(f.url, contentHash);
             if (!seenRawHashes.has(contentHash)) {

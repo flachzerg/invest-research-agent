@@ -188,7 +188,14 @@ export async function queryFinancialTrends(
          fm.*,
          ROW_NUMBER() OVER (
            PARTITION BY fm.metric_name, fm.period_type, fm.period_end
-           ORDER BY fm.disclosed_at DESC, fm.is_amended DESC, fm.accession_no DESC NULLS LAST, fm.id DESC
+           ORDER BY
+             CASE
+               WHEN fm.accession_no IS NOT NULL
+                 AND COALESCE(fm.xbrl_tag, '') NOT LIKE 'yahoo-finance:%'
+               THEN 0
+               ELSE 1
+             END ASC,
+             fm.disclosed_at DESC, fm.is_amended DESC, fm.accession_no DESC NULLS LAST, fm.id DESC
          ) AS rn
        FROM financial_metrics fm
        WHERE fm.company_id = $1

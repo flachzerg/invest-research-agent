@@ -188,30 +188,38 @@ export async function runIngestion(
           ],
         );
 
+        let rawItemId: number;
+        let canonicalTitle = item.title;
+        let canonicalBodyText = item.bodyText;
         if (inserted.rows.length === 0) {
           itemsDeduped += 1;
-          const existing = await pool.query<{ id: string }>(
-            "SELECT id FROM raw_items WHERE content_hash = $1",
+          const existing = await pool.query<{ id: string; title: string; body_text: string }>(
+            "SELECT id, title, body_text FROM raw_items WHERE content_hash = $1",
             [item.contentHash],
           );
-          if (existing.rows[0]) rawItemIdByHash.set(item.contentHash, Number(existing.rows[0].id));
-          continue;
+          if (!existing.rows[0]) continue;
+          rawItemId = Number(existing.rows[0].id);
+          canonicalTitle = existing.rows[0].title;
+          canonicalBodyText = existing.rows[0].body_text;
+          rawItemIdByHash.set(item.contentHash, rawItemId);
+        } else {
+          rawItemId = Number(inserted.rows[0]!.id);
+          rawItemIdByHash.set(item.contentHash, rawItemId);
+          itemsInserted += 1;
         }
 
-        const rawItemId = Number(inserted.rows[0]!.id);
-        rawItemIdByHash.set(item.contentHash, rawItemId);
-        itemsInserted += 1;
-
+        // Always run company matching & idempotent chunk upsert against the persisted canonical body_text
+        // so cross-company articles backfill missing chunks while preserving [charStart, charEnd) offsets.
         const matchedCompanies = matchCompaniesForItem(
-          item.title,
-          item.bodyText,
+          canonicalTitle,
+          canonicalBodyText,
           companies,
           extraAliasesByCompanyId,
           item.companyTickersHint,
         );
         if (matchedCompanies.length === 0) continue;
 
-        const chunks = chunkBodyText(item.bodyText, item.locatorPrefix);
+        const chunks = chunkBodyText(canonicalBodyText, item.locatorPrefix);
         for (const company of matchedCompanies) {
           for (const chunk of chunks) {
             const chunkRes = await pool.query<{ id: string }>(

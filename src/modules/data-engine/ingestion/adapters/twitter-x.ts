@@ -45,8 +45,9 @@ export class TwitterXAdapter implements SourceAdapter {
     const seenHashes = new Set<string>();
     const errors: string[] = [];
 
+    const hasSnapshotFile = existsSync(this.snapshotPath);
     // 1. Read verified public Twitter/X snapshots collected via opencli / Playwright
-    if (existsSync(this.snapshotPath)) {
+    if (hasSnapshotFile) {
       try {
         const parsed = JSON.parse(await readFile(this.snapshotPath, "utf-8")) as TwitterSnapshotFile;
         for (const item of parsed.items ?? []) {
@@ -130,6 +131,12 @@ export class TwitterXAdapter implements SourceAdapter {
       } catch (err) {
         errors.push(`Twitter/X feed failed (${feed.handle ?? feed.url}): ${err instanceof Error ? err.message : String(err)}`);
       }
+    }
+
+    if (!hasSnapshotFile && feeds.length === 0) {
+      errors.push(
+        `Twitter/X has no configured feeds and no local snapshot at ${this.snapshotPath}; provide public RSS/mirror feeds or collect a public snapshot via opencli/Playwright.`,
+      );
     }
 
     return { rawItems, financialMetrics: [], peopleEvents: [], errors };

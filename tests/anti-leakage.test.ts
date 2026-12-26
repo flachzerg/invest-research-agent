@@ -1,8 +1,9 @@
+import { Pool } from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { loadConfig } from "../src/config.js";
 import { ContextCompiler } from "../src/modules/context-builder/compiler.js";
+import { detectSignals } from "../src/modules/data-engine/signals/detector.js";
 import { runMigrations } from "../src/modules/data-engine/storage/migrate.js";
-import { createPool } from "../src/modules/data-engine/storage/pool.js";
 import {
   getCompanyByTicker,
   getPeopleChanges,
@@ -13,41 +14,83 @@ import {
 import { MemoryService, saveEpisodicSnapshot, saveSemanticRule } from "../src/modules/memory/index.js";
 import { verifyAndFinalizeReport } from "../src/modules/verifier/verifier.js";
 
+const SCHEMA = `test_anti_leak_${Date.now()}`;
 const cfg = loadConfig();
-const pool = createPool(cfg.databaseUrl);
 
 describe("Point-in-Time Anti-Leakage Isolation (T1 < T2)", () => {
+  const adminPool = new Pool({ connectionString: cfg.databaseUrl });
+  const pool = new Pool({
+    connectionString: cfg.databaseUrl,
+    options: `-c search_path=${SCHEMA},public`,
+  });
+
   const T1 = new Date("2025-06-30T23:59:59.999Z");
   const T2 = new Date("2025-09-15T12:00:00.000Z");
   let msftId = 0;
+  let rssSourceId = 0;
   let t2ChunkId = 0;
 
   beforeAll(async () => {
+    await adminPool.query(`CREATE SCHEMA IF NOT EXISTS "${SCHEMA}"`);
     await runMigrations(pool);
     const msft = await getCompanyByTicker(pool, "MSFT");
     if (!msft) throw new Error("MSFT seed missing");
     msftId = msft.id;
 
-    const src = await pool.query<{ id: string }>("SELECT id FROM sources WHERE source_type = 'rss' LIMIT 1");
-    const sourceId = Number(src.rows[0]!.id);
+    const src = await pool.query<{ id: string }>(
+      "SELECT id FROM sources WHERE source_type = 'rss' AND config->>'kind' = 'official_blog' LIMIT 1",
+    );
+    rssSourceId = Number(src.rows[0]!.id);
+
+    // Insert pre-T1 baseline official items so detectSignals(T1) has active baseline
+    for (const [idx, ts, text] of [
+      [1, "2025-05-05T10:00:00.000Z", "Microsoft Azure posts strong growth and expanding cloud demand."],
+      [2, "2025-05-15T10:00:00.000Z", "Microsoft announces confident AI infrastructure investment and scaling momentum."],
+      [3, "2025-06-22T10:00:00.000Z", "Microsoft notes cautious macroeconomic headwinds and supply constraints."],
+      [4, "2025-06-26T10:00:00.000Z", "Microsoft highlights cautious cost pressure and regulatory compliance uncertainty."],
+      [5, "2025-06-28T10:00:00.000Z", "Microsoft reiterates cautious capacity constraints and bottleneck risks."],
+    ] as const) {
+      const r = await pool.query<{ id: string }>(
+        `INSERT INTO raw_items (source_id, external_id, content_hash, url, title, published_at, body_text)
+         VALUES ($1, $2, $3, $4, $5, $6::timestamptz, $7)
+         RETURNING id`,
+        [rssSourceId, `t1-item-${idx}`, `t1-hash-${idx}`, `https://example.com/t1-${idx}`, `MSFT Update ${idx}`, ts, text],
+      );
+      await pool.query(
+        `INSERT INTO evidence_chunks (raw_item_id, company_id, location_ref, char_start, char_end, quote_text)
+         VALUES ($1, $2, 'para:1', 0, $3, $4)`,
+        [Number(r.rows[0]!.id), msftId, text.length, text],
+      );
+    }
+  });
+
+  afterAll(async () => {
+    await pool.end();
+    await adminPool.query(`DROP SCHEMA IF EXISTS "${SCHEMA}" CASCADE`);
+    await adminPool.end();
+  });
+
+  it("blocks all T2 facts, memories, signals, detectSignals deltas, and citations when querying at T1", async () => {
+    // Capture T1 signal snapshot BEFORE any T2 data exists in the database
+    const t1SignalsBeforeT2 = await detectSignals(pool, { ticker: "MSFT", asOfDate: T1 });
+    expect(t1SignalsBeforeT2.length).toBeGreaterThan(0);
 
     // Insert T2 future raw_item + evidence_chunk
     const rawRes = await pool.query<{ id: string }>(
       `INSERT INTO raw_items (source_id, external_id, content_hash, url, title, published_at, body_text)
        VALUES ($1, 'leak-test-t2', 'leak-hash-t2', 'https://example.com/leak-t2', 'Future T2 Release', $2::timestamptz,
-               'Microsoft Azure Q1 2026 future secret milestone exceeded expectations.')
-       ON CONFLICT (content_hash) DO UPDATE SET title = EXCLUDED.title
+               'Microsoft Azure Q1 2026 future secret milestone exceeded expectations with breakthrough strong demand.')
        RETURNING id`,
-      [sourceId, T2.toISOString()],
+      [rssSourceId, T2.toISOString()],
     );
     const rawId = Number(rawRes.rows[0]!.id);
-
-    await pool.query("DELETE FROM evidence_chunks WHERE raw_item_id = $1", [rawId]);
+    const t2Text =
+      "Microsoft Azure Q1 2026 future secret milestone exceeded expectations with breakthrough strong demand.";
     const chRes = await pool.query<{ id: string }>(
       `INSERT INTO evidence_chunks (raw_item_id, company_id, location_ref, char_start, char_end, quote_text)
-       VALUES ($1, $2, 'para:1', 0, 68, 'Microsoft Azure Q1 2026 future secret milestone exceeded expectations.')
+       VALUES ($1, $2, 'para:1', 0, $3, $4)
        RETURNING id`,
-      [rawId, msftId],
+      [rawId, msftId, t2Text.length, t2Text],
     );
     t2ChunkId = Number(chRes.rows[0]!.id);
 
@@ -55,18 +98,15 @@ describe("Point-in-Time Anti-Leakage Isolation (T1 < T2)", () => {
     await pool.query(
       `INSERT INTO financial_metrics (company_id, metric_name, period_type, fiscal_period, period_start, period_end,
                                       filed_date, disclosed_at, value, unit, accession_no)
-       VALUES ($1, 'revenue', 'QTD', '2025-Q4-LEAK', '2025-07-01', '2025-09-30', '2025-09-15', $2::timestamptz, 77700000000, 'USD', 'LEAK-ACC-T2')
-       ON CONFLICT DO NOTHING`,
+       VALUES ($1, 'revenue', 'QTD', '2025-Q4-LEAK', '2025-07-01', '2025-09-30', '2025-09-15', $2::timestamptz, 77700000000, 'USD', 'LEAK-ACC-T2')`,
       [msftId, T2.toISOString()],
     );
 
-    // Insert T2 future people change
-    await pool.query("DELETE FROM people_timeline WHERE person_name = 'Future Executive T2'");
+    // Insert T2 future people change (also test linked raw_item published after T1 even if disclosed_at is earlier)
     await pool.query(
-      `INSERT INTO people_timeline (company_id, person_name, role, change_type, disclosed_at, evidence_tier, summary)
-       VALUES ($1, 'Future Executive T2', 'EVP Cloud', 'joined', $2::timestamptz, 1, 'Joined at T2')
-       ON CONFLICT DO NOTHING`,
-      [msftId, T2.toISOString()],
+      `INSERT INTO people_timeline (company_id, person_name, role, change_type, disclosed_at, evidence_tier, raw_item_id, summary)
+       VALUES ($1, 'Future Executive T2', 'EVP Cloud', 'joined', $2::timestamptz, 1, $3, 'Joined at T2')`,
+      [msftId, T2.toISOString(), rawId],
     );
 
     // Insert T2 future signal
@@ -75,8 +115,7 @@ describe("Point-in-Time Anti-Leakage Isolation (T1 < T2)", () => {
                             independent_source_count, source_types, best_credibility_tier, confidence,
                             what_happened, why_follow_up, counter_evidence, evidence_refs)
        VALUES ('leak-sig-t2', $1, 'attention_spike', $2::timestamptz, $2::timestamptz, $2::timestamptz,
-               1, '["rss"]'::jsonb, 1, 0.85, 'Future T2 spike', 'Future followup', 'None', '[]'::jsonb)
-       ON CONFLICT (signal_key) DO NOTHING`,
+               1, '["rss"]'::jsonb, 1, 0.85, 'Future T2 spike', 'Future followup', 'None', '[]'::jsonb)`,
       [msftId, T2.toISOString()],
     );
 
@@ -96,13 +135,27 @@ describe("Point-in-Time Anti-Leakage Isolation (T1 < T2)", () => {
       memoryValue: { note: "T2 only rule" },
       validFrom: T2,
     });
-  });
 
-  afterAll(async () => {
-    await pool.end();
-  });
+    // Re-run detectSignals at T1 AFTER inserting T2 data: scores, counts, and refs must be identical
+    const t1SignalsAfterT2 = await detectSignals(pool, { ticker: "MSFT", asOfDate: T1 });
+    expect(
+      t1SignalsAfterT2.map((s) => ({
+        signalKey: s.signalKey,
+        confidence: s.confidence,
+        independentSourceCount: s.independentSourceCount,
+        metadata: s.metadata,
+        refIds: s.evidenceRefs.map((r) => r.chunkId),
+      })),
+    ).toEqual(
+      t1SignalsBeforeT2.map((s) => ({
+        signalKey: s.signalKey,
+        confidence: s.confidence,
+        independentSourceCount: s.independentSourceCount,
+        metadata: s.metadata,
+        refIds: s.evidenceRefs.map((r) => r.chunkId),
+      })),
+    );
 
-  it("blocks all T2 facts, memories, signals, and citations when querying at T1", async () => {
     const [fins, evs, people, sigs, mem] = await Promise.all([
       queryFinancialTrends(pool, { ticker: "MSFT", asOfDate: T1 }),
       searchEvidence(pool, { ticker: "MSFT", asOfDate: T1 }),

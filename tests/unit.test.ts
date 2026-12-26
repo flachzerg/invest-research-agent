@@ -116,8 +116,10 @@ describe("Context Ranker & Turn-Safe Windowing", () => {
 });
 
 describe("Signal Confidence & Verifier Parser", () => {
-  it("caps Tier-4 only signals at 0.45 confidence", () => {
+  it("caps Tier-4 only signals at 0.45 confidence even if semantic policy exceeds bounds", () => {
     expect(computeSignalConfidence(4, 3)).toBeLessThanOrEqual(0.45);
+    expect(computeSignalConfidence(4, 3, 0.9)).toBeLessThanOrEqual(0.45);
+    expect(computeSignalConfidence(4, 3, -0.5)).toBe(0);
     expect(computeSignalConfidence(1, 2)).toBeGreaterThan(0.85);
   });
 
@@ -172,10 +174,11 @@ describe("Signal Confidence & Verifier Parser", () => {
     const arxivXml = `<?xml version="1.0" encoding="UTF-8"?>
       <feed>
         <entry>
-          <id>http://arxiv.org/abs/2603.12345v1</id>
-          <published>2026-03-20T00:00:00Z</published>
+          <id>http://arxiv.org/abs/2603.12345v2</id>
+          <published>2026-03-01T00:00:00Z</published>
+          <updated>2026-04-01T00:00:00Z</updated>
           <title>Efficient Inference on Blackwell GPUs</title>
-          <summary>We present low-latency FP4 inference kernels.</summary>
+          <summary>Revised v2 adds new benchmark results disclosed in April.</summary>
           <author><name>Alice Researcher</name></author>
           <category term="cs.AI"/>
         </entry>
@@ -183,9 +186,12 @@ describe("Signal Confidence & Verifier Parser", () => {
     const papers = parseArxivAtomXml(arxivXml);
     expect(papers).toHaveLength(1);
     expect(papers[0]).toMatchObject({
-      paperId: "2603.12345v1",
+      paperId: "2603.12345v2",
       authors: ["Alice Researcher"],
       categories: ["cs.AI"],
+      firstPublishedAt: "2026-03-01T00:00:00.000Z",
+      updatedAt: "2026-04-01T00:00:00.000Z",
+      publishedAt: "2026-04-01T00:00:00.000Z",
     });
   });
 });

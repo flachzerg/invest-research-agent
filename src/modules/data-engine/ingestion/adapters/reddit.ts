@@ -44,6 +44,7 @@ export class RedditAdapter implements SourceAdapter {
     const targetTickers = new Set(ctx.companies.map((c) => c.ticker));
     const rawItems: NormalizedRawItem[] = [];
     const seenHashes = new Set<string>();
+    const snapshotSubreddits = new Set<string>();
     const errors: string[] = [];
 
     // 1. Ingest locally collected public Reddit snapshot if available (e.g. via opencli/Playwright)
@@ -64,6 +65,7 @@ export class RedditAdapter implements SourceAdapter {
           const contentHash = computeContentHash("reddit", item.externalId, bodyText);
           if (seenHashes.has(contentHash)) continue;
           seenHashes.add(contentHash);
+          if (item.subreddit) snapshotSubreddits.add(item.subreddit.toLowerCase());
 
           rawItems.push({
             sourceId: source.id,
@@ -110,8 +112,7 @@ export class RedditAdapter implements SourceAdapter {
           { rateLimiter: this.rateLimiter, fetchImpl: ctx.fetchImpl, timeoutMs: 8_000, maxRetries: 0 },
         );
         if (!res.ok) {
-          // Only record error if we have no snapshot data at all for Reddit
-          if (rawItems.length === 0) {
+          if (!snapshotSubreddits.has(sub.toLowerCase())) {
             errors.push(`Reddit r/${sub} RSS HTTP ${res.status}`);
           }
           continue;
@@ -140,7 +141,7 @@ export class RedditAdapter implements SourceAdapter {
           });
         }
       } catch (err) {
-        if (rawItems.length === 0) {
+        if (!snapshotSubreddits.has(sub.toLowerCase())) {
           errors.push(`Reddit r/${sub} failed: ${err instanceof Error ? err.message : String(err)}`);
         }
       }
