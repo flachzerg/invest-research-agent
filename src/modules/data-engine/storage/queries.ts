@@ -188,7 +188,14 @@ export async function queryFinancialTrends(
          fm.*,
          ROW_NUMBER() OVER (
            PARTITION BY fm.metric_name, fm.period_type, fm.period_end
-           ORDER BY fm.disclosed_at DESC, fm.is_amended DESC, fm.accession_no DESC NULLS LAST, fm.id DESC
+           ORDER BY
+             CASE
+               WHEN fm.accession_no IS NOT NULL
+                 AND COALESCE(fm.xbrl_tag, '') NOT LIKE '%yahoo-finance%'
+               THEN 0
+               ELSE 1
+             END ASC,
+             fm.disclosed_at DESC, fm.is_amended DESC, fm.accession_no DESC NULLS LAST, fm.id DESC
          ) AS rn
        FROM financial_metrics fm
        WHERE fm.company_id = $1
@@ -418,14 +425,16 @@ export async function getPeopleChanges(
     summary: string;
     source_url: string | null;
   }>(
-    `SELECT id, person_name, role, change_type, event_date::text AS event_date,
-            disclosed_at::text AS disclosed_at, evidence_tier, status,
-            raw_item_id, chunk_id, summary, source_url
-     FROM people_timeline
-     WHERE company_id = $1
-       AND disclosed_at <= $2::timestamptz
-       AND ($3::timestamptz IS NULL OR disclosed_at >= $3::timestamptz)
-     ORDER BY disclosed_at DESC, evidence_tier ASC, id DESC
+    `SELECT pt.id, pt.person_name, pt.role, pt.change_type, pt.event_date::text AS event_date,
+            pt.disclosed_at::text AS disclosed_at, pt.evidence_tier, pt.status,
+            pt.raw_item_id, pt.chunk_id, pt.summary, pt.source_url
+     FROM people_timeline pt
+     LEFT JOIN raw_items r ON r.id = pt.raw_item_id
+     WHERE pt.company_id = $1
+       AND pt.disclosed_at <= $2::timestamptz
+       AND (r.id IS NULL OR r.published_at <= $2::timestamptz)
+       AND ($3::timestamptz IS NULL OR pt.disclosed_at >= $3::timestamptz)
+     ORDER BY pt.disclosed_at DESC, pt.evidence_tier ASC, pt.id DESC
      LIMIT $4`,
     [company.id, effectiveUntil.toISOString(), params.since ? params.since.toISOString() : null, limit],
   );

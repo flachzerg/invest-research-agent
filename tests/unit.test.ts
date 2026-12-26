@@ -2,7 +2,13 @@ import { describe, expect, it } from "vitest";
 import { parseUtcTimestamp, redactSecrets } from "../src/config.js";
 import { rankAndDiversifyEvidence, truncateToolOutputText } from "../src/modules/context-builder/ranker.js";
 import { chunkBodyText, matchCompaniesForItem } from "../src/modules/data-engine/ingestion/chunker.js";
-import { computeSignalConfidence } from "../src/modules/data-engine/signals/detector.js";
+import { parseArxivAtomXml } from "../src/modules/data-engine/ingestion/adapters/arxiv.js";
+import { parseYouTubeAtomXml } from "../src/modules/data-engine/ingestion/adapters/youtube.js";
+import {
+  computeLexiconSentimentScore,
+  computeManagementToneScore,
+  computeSignalConfidence,
+} from "../src/modules/data-engine/signals/detector.js";
 import { parseReportMarkdown } from "../src/modules/verifier/parser.js";
 import { groupAtomicMessageUnits, pruneMessagesPreservingToolPairs } from "../src/runtime/pi/windowing.js";
 
@@ -110,8 +116,10 @@ describe("Context Ranker & Turn-Safe Windowing", () => {
 });
 
 describe("Signal Confidence & Verifier Parser", () => {
-  it("caps Tier-4 only signals at 0.45 confidence", () => {
+  it("caps Tier-4 only signals at 0.45 confidence even if semantic policy exceeds bounds", () => {
     expect(computeSignalConfidence(4, 3)).toBeLessThanOrEqual(0.45);
+    expect(computeSignalConfidence(4, 3, 0.9)).toBeLessThanOrEqual(0.45);
+    expect(computeSignalConfidence(4, 3, -0.5)).toBe(0);
     expect(computeSignalConfidence(1, 2)).toBeGreaterThan(0.85);
   });
 
@@ -132,5 +140,62 @@ describe("Signal Confidence & Verifier Parser", () => {
     expect(parsed.claims[2]!.isAbstain).toBe(true);
     expect(parsed.quotes.length).toBe(1);
     expect(parsed.quotes[0]!.quoteText).toBe("Blackwell demand exceeds supply");
+  });
+
+  it("scores sentiment and management tone deterministically with negation handling", () => {
+    expect(computeLexiconSentimentScore("NVIDIA reports record revenue growth and strong demand")).toBeGreaterThan(0.5);
+    expect(computeLexiconSentimentScore("Export restriction causes delay and antitrust investigation risk")).toBeLessThan(-0.5);
+    expect(computeLexiconSentimentScore("Demand is not strong and growth is not accelerating")).toBeLessThan(0);
+
+    expect(computeManagementToneScore("Management is confident in scaling robust expansion")).toBeGreaterThan(0.5);
+    expect(computeManagementToneScore("We remain cautious given macroeconomic headwinds and supply constraints")).toBeLessThan(-0.5);
+  });
+
+  it("parses YouTube and arXiv Atom feeds into normalized structures", () => {
+    const ytXml = `<?xml version="1.0" encoding="UTF-8"?>
+      <feed xmlns:yt="http://www.youtube.com/xml/schemas/2015" xmlns:media="http://search.yahoo.com/mrss/">
+        <entry>
+          <yt:videoId>abc123XYZ</yt:videoId>
+          <title>NVIDIA GTC Keynote</title>
+          <author><name>NVIDIA</name></author>
+          <published>2026-03-01T16:00:00Z</published>
+          <updated>2026-04-01T16:00:00Z</updated>
+          <link rel="alternate" href="https://www.youtube.com/watch?v=abc123XYZ"/>
+          <media:group><media:description>Updated April description with new Blackwell Ultra benchmarks.</media:description></media:group>
+        </entry>
+      </feed>`;
+    const vids = parseYouTubeAtomXml(ytXml);
+    expect(vids).toHaveLength(1);
+    expect(vids[0]).toMatchObject({
+      videoId: "abc123XYZ",
+      title: "NVIDIA GTC Keynote",
+      author: "NVIDIA",
+      firstPublishedAt: "2026-03-01T16:00:00.000Z",
+      updatedAt: "2026-04-01T16:00:00.000Z",
+      publishedAt: "2026-04-01T16:00:00.000Z",
+    });
+
+    const arxivXml = `<?xml version="1.0" encoding="UTF-8"?>
+      <feed>
+        <entry>
+          <id>http://arxiv.org/abs/2603.12345v2</id>
+          <published>2026-03-01T00:00:00Z</published>
+          <updated>2026-04-01T00:00:00Z</updated>
+          <title>Efficient Inference on Blackwell GPUs</title>
+          <summary>Revised v2 adds new benchmark results disclosed in April.</summary>
+          <author><name>Alice Researcher</name></author>
+          <category term="cs.AI"/>
+        </entry>
+      </feed>`;
+    const papers = parseArxivAtomXml(arxivXml);
+    expect(papers).toHaveLength(1);
+    expect(papers[0]).toMatchObject({
+      paperId: "2603.12345v2",
+      authors: ["Alice Researcher"],
+      categories: ["cs.AI"],
+      firstPublishedAt: "2026-03-01T00:00:00.000Z",
+      updatedAt: "2026-04-01T00:00:00.000Z",
+      publishedAt: "2026-04-01T00:00:00.000Z",
+    });
   });
 });
